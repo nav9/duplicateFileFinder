@@ -13,11 +13,15 @@ namespace gui {
 
 namespace {
 
-constexpr int kSettingsVersion = 1;
+constexpr int kSettingsVersion = 2;
 
 double clampNumber(double value, double minimum, double maximum, double fallback) {
     if (value < minimum || value > maximum) return fallback;
     return value;
+}
+
+std::string read_string(const json::Value& value, const std::string& fallback = {}) {
+    return value.is_string() ? value.as_string() : fallback;
 }
 
 } // namespace
@@ -76,6 +80,9 @@ bool Settings::load() {
     dark_theme = (*parsed)["general"]["dark_theme"].as_bool(dark_theme);
     confirmations_enabled =
         (*parsed)["general"]["confirmations"].as_bool(confirmations_enabled);
+    last_browse_folder = read_string((*parsed)["general"]["last_browse_folder"]);
+    workspace_folder = read_string((*parsed)["general"]["workspace_folder"]);
+    last_workspace = read_string((*parsed)["general"]["last_workspace"]);
 
     show_hidden_entries =
         (*parsed)["scanning"]["include_hidden"].as_bool(show_hidden_entries);
@@ -90,7 +97,7 @@ bool Settings::load() {
         clampNumber(bufferValue, 4096.0, 16.0 * 1024 * 1024, 65536.0));
 
     const std::string mode = (*parsed)["duplicates"]["default_mode"].as_string();
-    if (mode == "preview" || mode == "quarantine" || mode == "unique" || mode == "merge") {
+    if (mode == "quarantine" || mode == "unique" || mode == "merge") {
         default_mode = mode;
     }
 
@@ -100,20 +107,14 @@ bool Settings::load() {
         (*parsed)["sentences"]["collapse_whitespace"].as_bool(sentences_collapse_whitespace);
     sentences_case_insensitive =
         (*parsed)["sentences"]["case_insensitive"].as_bool(sentences_case_insensitive);
-    useless_custom_patterns = (*parsed)["useless"]["custom_patterns"].as_string();
+    sentences_line_mode =
+        (*parsed)["sentences"]["line_mode"].as_bool(sentences_line_mode);
+    sentences_punctuation_mode =
+        (*parsed)["sentences"]["punctuation_mode"].as_bool(sentences_punctuation_mode);
+    sentences_start_marker = read_string((*parsed)["sentences"]["start_marker"]);
+    sentences_end_marker = read_string((*parsed)["sentences"]["end_marker"]);
 
-    const std::string resizeMode = (*parsed)["resize"]["mode"].as_string();
-    if (resizeMode == "copies" || resizeMode == "inplace") resize_mode = resizeMode;
-    resize_max_width = static_cast<int>(clampNumber(
-        (*parsed)["resize"]["max_width"].as_double(resize_max_width), 1.0, 20000.0, 1920.0));
-    resize_max_height = static_cast<int>(clampNumber(
-        (*parsed)["resize"]["max_height"].as_double(resize_max_height), 1.0, 20000.0, 1080.0));
-    resize_percent = clampNumber(
-        (*parsed)["resize"]["percent"].as_double(resize_percent), 1.0, 1000.0, 50.0);
-    resize_quality = static_cast<int>(clampNumber(
-        (*parsed)["resize"]["quality"].as_double(resize_quality), 1.0, 100.0, 90.0));
-    resize_allow_upscale =
-        (*parsed)["resize"]["allow_upscale"].as_bool(resize_allow_upscale);
+    useless_custom_patterns = (*parsed)["useless"]["custom_patterns"].as_string();
 
     logging_enabled = (*parsed)["logging"]["enabled"].as_bool(logging_enabled);
     const std::string level = (*parsed)["logging"]["level"].as_string();
@@ -154,22 +155,21 @@ bool Settings::save() {
     json::Value general;
     general.set("dark_theme", dark_theme);
     general.set("confirmations", confirmations_enabled);
+    general.set("last_browse_folder", last_browse_folder);
+    general.set("workspace_folder", workspace_folder);
+    general.set("last_workspace", last_workspace);
 
     json::Value sentences;
     sentences.set("trim_whitespace", sentences_trim_whitespace);
     sentences.set("collapse_whitespace", sentences_collapse_whitespace);
     sentences.set("case_insensitive", sentences_case_insensitive);
+    sentences.set("line_mode", sentences_line_mode);
+    sentences.set("punctuation_mode", sentences_punctuation_mode);
+    sentences.set("start_marker", sentences_start_marker);
+    sentences.set("end_marker", sentences_end_marker);
 
     json::Value useless;
     useless.set("custom_patterns", useless_custom_patterns);
-
-    json::Value resize;
-    resize.set("mode", resize_mode);
-    resize.set("max_width", resize_max_width);
-    resize.set("max_height", resize_max_height);
-    resize.set("percent", resize_percent);
-    resize.set("quality", resize_quality);
-    resize.set("allow_upscale", resize_allow_upscale);
 
     json::Value root;
     root.set("version", kSettingsVersion);
@@ -178,7 +178,6 @@ bool Settings::save() {
     root.set("duplicates", duplicates);
     root.set("sentences", sentences);
     root.set("useless", useless);
-    root.set("resize", resize);
     root.set("logging", logging);
 
     const std::string text = json::dump(root, true) + "\n";
@@ -215,6 +214,9 @@ bool Settings::save() {
 void Settings::resetToDefaults() {
     dark_theme = true;
     confirmations_enabled = true;
+    last_browse_folder.clear();
+    workspace_folder.clear();
+    last_workspace.clear();
     show_hidden_entries = true;
     follow_filesystem_boundaries = false;
     compare_whole_trees = true;
@@ -223,13 +225,11 @@ void Settings::resetToDefaults() {
     sentences_trim_whitespace = true;
     sentences_collapse_whitespace = false;
     sentences_case_insensitive = false;
+    sentences_line_mode = true;
+    sentences_punctuation_mode = false;
+    sentences_start_marker.clear();
+    sentences_end_marker.clear();
     useless_custom_patterns.clear();
-    resize_mode = "copies";
-    resize_max_width = 1920;
-    resize_max_height = 1080;
-    resize_percent = 50.0;
-    resize_quality = 90;
-    resize_allow_upscale = false;
     logging_enabled = false;
     log_level = "Info";
     log_max_file_size = 10485760;

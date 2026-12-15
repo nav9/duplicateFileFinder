@@ -28,7 +28,14 @@ std::vector<std::byte> utf16le_of(const std::string& ascii) {
     return bytes;
 }
 
-std::vector<std::string> split(const std::string& text) { return split_sentences(text); }
+// The default recognition mode is now "one non-empty line per sentence". These
+// tests cover the optional punctuation heuristic, so they ask for it explicitly.
+std::vector<std::string> split(const std::string& text) {
+    SentencePolicy policy;
+    policy.line_mode = false;
+    policy.punctuation_mode = true;
+    return split_sentences(text, policy);
+}
 
 void test_basic_splitting() {
     CHECK_EQ(split("Hello world. This is next! And last?").size(), size_t(3));
@@ -68,12 +75,16 @@ void test_conservative_rules() {
 
 void test_policies() {
     SentencePolicy trim;
+    trim.line_mode = false;
+    trim.punctuation_mode = true;
     trim.trim_boundary_whitespace = true;
     const auto trimmed = split_sentences("  One.  Two.  ", trim);
     CHECK_EQ(trimmed.size(), size_t(2));
     CHECK_EQ(trimmed[0], std::string("One."));
 
     SentencePolicy keep;
+    keep.line_mode = false;
+    keep.punctuation_mode = true;
     keep.trim_boundary_whitespace = false;
     const auto untrimmed = split_sentences("  One.  Two.  ", keep);
     CHECK_EQ(untrimmed[0], std::string("  One."));
@@ -84,6 +95,8 @@ void test_policies() {
     CHECK(distinct[0] != distinct[1]);
 
     SentencePolicy collapse;
+    collapse.line_mode = false;
+    collapse.punctuation_mode = true;
     collapse.normalize_internal_whitespace = true;
     const auto collapsed = split_sentences("a  b. a b.", collapse);
     CHECK_EQ(collapsed[0], collapsed[1]);
@@ -96,6 +109,8 @@ void test_deduplication_and_provenance() {
         {"second.txt", "Two. Three."},
     };
     SentencePolicy policy;
+    policy.line_mode = false;
+    policy.punctuation_mode = true;
     auto result = deduplicate_sentences(sources, policy);
     CHECK(result.ok());
     const SentenceDedupResult& dedup = result.value();
@@ -121,6 +136,8 @@ void test_deduplication_and_provenance() {
     CHECK_EQ(sensitive.value().unique_sentences, size_t(3));
 
     SentencePolicy insensitive;
+    insensitive.line_mode = false;
+    insensitive.punctuation_mode = true;
     insensitive.case_sensitive = false;
     auto folded = deduplicate_sentences(cases, insensitive);
     CHECK_EQ(folded.value().unique_sentences, size_t(2));
@@ -130,6 +147,33 @@ void test_deduplication_and_provenance() {
     CHECK_EQ(empty.value().total_sentences, size_t(0));
     CHECK(!empty.value().warnings.empty());
     std::cout << "text: deduplication and provenance\n";
+}
+
+void test_line_and_marker_modes() {
+    // Default: one non-empty line per sentence, regardless of punctuation.
+    const auto lines = split_sentences("First line.\nSecond line?\n\nThird line");
+    CHECK_EQ(lines.size(), size_t(3));
+    CHECK_EQ(lines[0], std::string("First line."));
+    CHECK_EQ(lines[1], std::string("Second line?"));
+    CHECK_EQ(lines[2], std::string("Third line"));
+
+    // Explicit markers group several lines into one sentence.
+    SentencePolicy markers;
+    markers.line_mode = true;
+    markers.start_marker = "BEGIN:VCARD";
+    markers.end_marker = "END:VCARD";
+    const auto blocks = split_sentences(
+        "intro line\nBEGIN:VCARD\nFN:Ada\nEND:VCARD\ntrailing line", markers);
+    CHECK_EQ(blocks.size(), size_t(3));
+    CHECK_EQ(blocks[0], std::string("intro line"));
+    CHECK_EQ(blocks[1], std::string("BEGIN:VCARD FN:Ada END:VCARD"));
+    CHECK_EQ(blocks[2], std::string("trailing line"));
+
+    // An unterminated block is kept instead of being dropped.
+    const auto open = split_sentences("BEGIN:VCARD\nFN:Grace", markers);
+    CHECK_EQ(open.size(), size_t(1));
+    CHECK_EQ(open[0], std::string("BEGIN:VCARD FN:Grace"));
+    std::cout << "text: line and marker modes\n";
 }
 
 void test_encoding_detection() {
@@ -213,6 +257,7 @@ int main() {
     test_basic_splitting();
     test_conservative_rules();
     test_policies();
+    test_line_and_marker_modes();
     test_deduplication_and_provenance();
     test_encoding_detection();
     test_read_and_write();

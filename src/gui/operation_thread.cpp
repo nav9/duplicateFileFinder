@@ -1,5 +1,6 @@
 #include "dupli/gui/operation_thread.hpp"
 
+#include "dupli/gui/wx_utils.hpp"
 #include "dupli/real_filesystem.hpp"
 
 #include <exception>
@@ -10,9 +11,15 @@ namespace dupli {
 namespace gui {
 
 wxDEFINE_EVENT(EVT_DUPLI_OPERATION_DONE, wxThreadEvent);
+wxDEFINE_EVENT(EVT_DUPLI_OPERATION_PROGRESS, wxThreadEvent);
 
 OperationThread::OperationThread(wxEvtHandler* sink, OperationRequest request)
     : wxThread(wxTHREAD_JOINABLE), m_sink(sink), m_request(std::move(request)) {}
+
+void OperationThread::wait_if_paused() {
+    std::unique_lock<std::mutex> lock(m_pauseMutex);
+    m_pauseCv.wait(lock, [this] { return !m_paused.load() || m_cancel.load(); });
+}
 
 wxThread::ExitCode OperationThread::Entry() {
     OperationResult outcome;
@@ -50,6 +57,14 @@ void OperationThread::run(OperationResult& outcome) {
         options.cross_filesystem_boundaries = m_request.cross_filesystem_boundaries;
         options.excludes = m_request.excludes;
         options.max_entries = 500000; // Safety valve for accidental huge scans.
+        wxEvtHandler* sink = m_sink;
+        options.progress = [this, sink](const std::filesystem::path& path) {
+            wait_if_paused();
+            if (m_cancel.load()) return;
+            auto* event = new wxThreadEvent(EVT_DUPLI_OPERATION_PROGRESS);
+            event->SetString(fromUtf8(dupli::path_to_utf8(path)));
+            wxQueueEvent(sink, event);
+        };
 
         dupli::FileJournal journal(m_request.journal_path, clock);
         dupli::DuplicateManagerService service(fs, hasher, journal, clock);
@@ -65,7 +80,7 @@ void OperationThread::run(OperationResult& outcome) {
             return;
         }
 
-        auto classification = service.classify(scanned.value());
+        auto classification = service.classify(scanned.value(), options.progress);
         if (classification.has_error()) {
             outcome.error = classification.error().message;
             return;
@@ -83,10 +98,14 @@ void OperationThread::run(OperationResult& outcome) {
         report_options.include_tree_fingerprints = m_request.include_tree_fingerprints;
         builder.set_options(report_options);
 
+        // ReportBuilder keeps references to the scan and grouping, so finish the
+        // report before moving either of them into the result. Building after
+        // the move produced an empty summary and claimed no files were found.
+        dupli::Report report = builder.build("scan");
         outcome.scan = std::make_shared<dupli::ScanResult>(std::move(scanned.value()));
         outcome.classification =
             std::make_shared<dupli::ClassificationResult>(std::move(classification.value()));
-        outcome.report = std::make_shared<dupli::Report>(builder.build("scan"));
+        outcome.report = std::make_shared<dupli::Report>(std::move(report));
         outcome.success = true;
         return;
     }
@@ -111,8 +130,10 @@ void OperationThread::run(OperationResult& outcome) {
         dupli::PlanRequest request;
         request.mode = m_request.mode;
         request.destination = m_request.destination;
-        request.duplicate_groups = classification.grouping.groups;
-        request.unique_files = classification.grouping.unique_files;
+        request.duplicate_groups =
+            m_request.use_selection ? m_request.duplicate_groups : classification.grouping.groups;
+        request.unique_files =
+            m_request.use_selection ? m_request.unique_files : classification.grouping.unique_files;
         request.digest_by_id = classification.grouping.digest_by_id;
         request.git_roots = classification.git_roots;
         request.in_place = m_request.mode == dupli::ActionMode::InPlaceMerge;

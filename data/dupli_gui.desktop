@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Duplicate Manager
+GenericName=Duplicate file manager
+Comment=Find duplicate files, unique sentences and generated cache files; resize images
+Exec=dupli_gui
+Icon=dupli
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=duplicate;deduplicate;files;images;cleanup;
+StartupWMClass=dupli_gui

@@ -47,6 +47,18 @@ if(wxWidgets_FOUND)
     install(TARGETS dupli_gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+# --- Application icon and Linux launcher ------------------------------------
+# A taskbar panel takes the running window's icon from the window itself (set in
+# the frame from the embedded XPM), but a *pinned* launcher and the application
+# menu use the desktop entry and the installed SVG. Installing both is what makes
+# the icon appear consistently on Linux panels rather than as a generic square.
+if(UNIX AND NOT APPLE)
+    install(FILES ${CMAKE_SOURCE_DIR}/data/dupli.svg
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+    install(FILES ${CMAKE_SOURCE_DIR}/data/dupli_gui.desktop
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+endif()
+
 # CPack produces an OS-appropriate archive without requiring elevation.
 set(CPACK_PACKAGE_NAME "dupli")
 set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})

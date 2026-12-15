@@ -65,6 +65,20 @@ struct SentencePolicy {
     /// Comparison only; the output always keeps the first occurrence's exact
     /// text. Case-insensitive matching is opt-in, never silent.
     bool case_sensitive = true;
+
+    /// Recognition rules. The default treats every non-empty line as one
+    /// sentence: a sentence ends at the carriage return. This is predictable and
+    /// works for structured text (CSV, logs, exported notes) where punctuation
+    /// heuristics would merge or split the wrong things.
+    ///
+    /// `punctuation_mode` restores the conservative '.', '!' and '?' heuristic
+    /// for prose. `start_marker`/`end_marker` (both non-empty) take precedence:
+    /// text from the start marker to the end marker is one sentence even when it
+    /// spans several lines, e.g. BEGIN:VCARD ... END:VCARD.
+    bool line_mode = true;
+    bool punctuation_mode = false;
+    std::string start_marker;
+    std::string end_marker;
 };
 
 struct SentenceSource {

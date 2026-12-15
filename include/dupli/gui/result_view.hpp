@@ -2,28 +2,35 @@
 
 #include <wx/wx.h>
 #include <wx/choice.h>
+#include <wx/scrolwin.h>
 #include <wx/textctrl.h>
-#include <wx/treectrl.h>
 
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "dupli/grouping.hpp"
 #include "dupli/report.hpp"
 #include "dupli/service.hpp"
 
 namespace dupli {
 namespace gui {
 
-// Categorized, filterable view of one scan. The view renders exactly what the
-// backend reported; it never re-derives duplicate/unique decisions, so the GUI
-// cannot disagree with the CLI or with the report file.
-//
-// Results are built into plain UI data first (sections -> groups -> items). That
-// keeps searching/filtering cheap and stops widget code from depending on the
-// shape of the backend structs.
+class FilterLabel;
+
+/// Categorized, filterable view of one scan.
+///
+/// Rows are real widgets rather than tree nodes so each entry can carry the
+/// colour that explains it (green = keep, orange = duplicate, blue = unique,
+/// red = unreadable), a real checkbox, and a filter highlight. The view renders
+/// exactly what the backend reported; it never re-derives duplicate decisions.
 class ResultView : public wxPanel {
 public:
+    using DedupeHandler = std::function<void(std::vector<DuplicateGroup>)>;
+
     explicit ResultView(wxWindow* parent);
 
     void show_scan(std::shared_ptr<const ScanResult> scan,
@@ -34,45 +41,55 @@ public:
     bool has_data() const { return m_scan != nullptr; }
     size_t duplicate_group_count() const;
 
+    /// Duplicate groups with only the duplicate files that are still ticked.
+    /// The suggested keeper (first file) is always included.
+    std::vector<DuplicateGroup> selected_duplicate_groups() const;
+    /// Unique files whose checkbox is ticked.
+    std::vector<ScannedEntry> selected_unique_files() const;
+    std::vector<std::filesystem::path> selected_duplicate_paths() const;
+
+    void set_dedupe_handler(DedupeHandler handler) { m_dedupeHandler = std::move(handler); }
+
 private:
-    struct ItemData {
-        wxString path;
-        wxString note;
-        wxString details;
+    struct DuplicateRowData {
+        DuplicateGroup group;
+        wxCheckBox* groupCheck = nullptr;
+        /// A checkbox and the exact file it controls. Stored by path because a
+        /// live filter can hide rows, so a checkbox's vector index is not the
+        /// group's file index.
+        std::vector<std::pair<wxCheckBox*, std::string>> duplicateChecks;
     };
-    struct GroupData {
-        wxString title;
-        wxString evidence;
-        wxString details;
-        std::vector<ItemData> items;
-        std::vector<wxString> warnings;
-        bool requires_review = false;
-    };
-    struct SectionData {
-        wxString title;
-        wxString description;
-        std::vector<GroupData> groups;
+    struct UniqueRowData {
+        ScannedEntry entry;
+        wxCheckBox* check = nullptr;
     };
 
     void create_controls();
-    void build_sections();
     void rebuild();
-    void on_selection_changed(wxTreeEvent& event);
+    void update_headline();
     void on_filter_changed(wxCommandEvent& event);
     void on_filter_text(wxCommandEvent& event);
-    bool group_matches(const GroupData& group, const wxString& needle) const;
-    void show_details_for(const wxTreeItemId& item);
+    void toggle_group(DuplicateRowData& row, bool checked);
+    void open_group_details(const DuplicateGroup& group, size_t initialCopy);
+    void open_details(const std::vector<std::filesystem::path>& paths, const wxString& title,
+                      size_t initialCopy, bool duplicates);
 
     wxStaticText* m_headline = nullptr;
     wxChoice* m_section_filter = nullptr;
     wxTextCtrl* m_search = nullptr;
-    wxTreeCtrl* m_tree = nullptr;
-    wxTextCtrl* m_details = nullptr;
+    wxButton* m_clearFilter = nullptr;
+    wxScrolledWindow* m_rowsHost = nullptr;
+    wxBoxSizer* m_rows = nullptr;
 
     std::shared_ptr<const ScanResult> m_scan;
     std::shared_ptr<const ClassificationResult> m_classification;
     std::shared_ptr<const Report> m_report;
-    std::vector<SectionData> m_sections;
+    std::vector<DuplicateRowData> m_duplicateRows;
+    std::vector<UniqueRowData> m_uniqueRows;
+
+    /// Paths the user explicitly unticked. Kept across filter rebuilds.
+    std::set<std::string> m_unchecked;
+    DedupeHandler m_dedupeHandler;
     wxString m_empty_message = "Run a scan to see results here.";
 };
 

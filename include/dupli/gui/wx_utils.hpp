@@ -48,7 +48,7 @@ inline wxString format_bytes(uintmax_t bytes) {
     if (unit == 0) {
         return wxString::Format("%llu B", static_cast<unsigned long long>(bytes));
     }
-    return wxString::Format("%.1f %s", value, units[unit]);
+    return wxString::Format("%.1f", value) + " " + units[unit];
 }
 
 // Thousands separators make large counts readable without changing the value.

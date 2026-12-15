@@ -11,6 +11,9 @@ namespace gui {
 // Versioned, atomically saved user settings. Values are validated on load so a
 // hand-edited or corrupted file can never produce an unsafe configuration (for
 // example a zero hash buffer or a negative retention count).
+//
+// Per-workflow choices (folders, destination, patterns, sentence rules) live in
+// the workspace, not here. This file only holds genuinely global preferences.
 class Settings {
 public:
     static Settings& getInstance();
@@ -22,13 +25,23 @@ public:
     const std::string& loadError() const { return m_loadError; }
     const std::string& saveError() const { return m_saveError; }
 
-    /// Durable operation journal. Kept in application data (not cache, not the
-    /// source tree) because it is required to undo operations.
+    /// Default journal location, used only when no workspace is active.
     std::string journalPath() const;
 
     // General
     bool dark_theme = true;
     bool confirmations_enabled = true;
+
+    /// Last folder the user picked in any browse dialog. Remembered here (not
+    /// only in memory) so the next session reopens where they left off.
+    std::string last_browse_folder;
+
+    /// Folder that holds workspace files. Empty means the per-user application
+    /// data folder (see WorkspaceStore::directory()).
+    std::string workspace_folder;
+
+    /// Workspace loaded last, restored automatically at startup.
+    std::string last_workspace;
 
     // Scanning defaults (applied to new scans only)
     bool show_hidden_entries = true;
@@ -37,25 +50,19 @@ public:
     size_t hash_buffer_size = 65536;
 
     // Duplicate handling defaults
-    std::string default_mode = "quarantine"; // preview | quarantine | unique | merge
+    std::string default_mode = "quarantine"; // quarantine | unique | merge
 
-    // Unique Sentences defaults. These change the comparison only; the output
-    // always keeps the first occurrence's exact text.
+    // Unique Sentences defaults.
     bool sentences_trim_whitespace = true;
     bool sentences_collapse_whitespace = false;
     bool sentences_case_insensitive = false;
+    bool sentences_line_mode = true;
+    bool sentences_punctuation_mode = false;
+    std::string sentences_start_marker;
+    std::string sentences_end_marker;
 
-    // Useless Files defaults. Presets stay opt-in per scan; only the custom
-    // pattern list is remembered as a default.
+    // Useless Files defaults.
     std::string useless_custom_patterns;
-
-    // Resize Images defaults.
-    std::string resize_mode = "copies"; // copies | inplace
-    int resize_max_width = 1920;
-    int resize_max_height = 1080;
-    double resize_percent = 50.0;
-    int resize_quality = 90;
-    bool resize_allow_upscale = false;
 
     // Logging
     bool logging_enabled = false;

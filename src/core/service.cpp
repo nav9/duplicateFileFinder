@@ -16,11 +16,12 @@ Result<ScanResult> DuplicateManagerService::scan(const ScanOptions& options) con
 }
 
 Result<ClassificationResult> DuplicateManagerService::classify(
-    const ScanResult& scan_result) const {
+    const ScanResult& scan_result,
+    const std::function<void(const std::filesystem::path&)>& progress) const {
     ClassificationResult result;
 
     DuplicateGrouper grouper(m_fs, m_hasher);
-    result.grouping = grouper.group(scan_result.files());
+    result.grouping = grouper.group(scan_result.files(), 64 * 1024, progress);
 
     // Relationships are derived from the already-computed digests instead of
     // re-hashing every file, so classification cannot disagree with the report.

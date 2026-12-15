@@ -4,8 +4,10 @@
 #include <wx/thread.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,10 @@ struct OperationRequest {
     std::filesystem::path journal_path;
     std::shared_ptr<dupli::ScanResult> previous_scan;
     std::shared_ptr<dupli::ClassificationResult> previous_classification;
+    /// When true, plan only the supplied selection instead of every result.
+    bool use_selection = false;
+    std::vector<dupli::DuplicateGroup> duplicate_groups;
+    std::vector<dupli::ScannedEntry> unique_files;
 };
 
 // Everything the UI needs, delivered as one event. Pointers keep the payload
@@ -59,6 +65,8 @@ struct OperationResult {
 };
 
 wxDECLARE_EVENT(EVT_DUPLI_OPERATION_DONE, wxThreadEvent);
+/// Carries the full path currently being scanned in its string payload.
+wxDECLARE_EVENT(EVT_DUPLI_OPERATION_PROGRESS, wxThreadEvent);
 
 // Runs one operation on a worker thread and posts EVT_DUPLI_OPERATION_DONE to the
 // sink. Workers never touch widgets: all UI work happens in the event handler.
@@ -72,14 +80,33 @@ public:
     ~OperationThread() override = default;
 
     ExitCode Entry() override;
-    void Cancel() { m_cancel.store(true); }
+    void Cancel() {
+        m_cancel.store(true);
+        m_pauseCv.notify_all();
+    }
+
+    /// Cooperative pause: the worker blocks at the next progress callback so no
+    /// file is left half-analysed.
+    void Pause() { m_paused.store(true); }
+    void Resume() {
+        {
+            std::lock_guard<std::mutex> lock(m_pauseMutex);
+            m_paused.store(false);
+        }
+        m_pauseCv.notify_all();
+    }
+    bool is_paused() const { return m_paused.load(); }
 
 private:
     void run(OperationResult& outcome);
+    void wait_if_paused();
 
     wxEvtHandler* m_sink;
     OperationRequest m_request;
     std::atomic<bool> m_cancel{false};
+    std::atomic<bool> m_paused{false};
+    std::mutex m_pauseMutex;
+    std::condition_variable m_pauseCv;
 };
 
 } // namespace gui

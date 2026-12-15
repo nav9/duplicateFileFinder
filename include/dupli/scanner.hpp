@@ -4,6 +4,7 @@
 #include "dupli/result.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,13 @@ struct ScanOptions {
     std::vector<std::filesystem::path> excludes;
     /// Safety valve for accidental scans of huge trees; 0 means unlimited.
     size_t max_entries = 0;
+    /// Optional progress callback, invoked on the worker thread with the full
+    /// path currently being visited. The GUI uses it to show what is being
+    /// scanned; the core never touches a widget itself.
+    std::function<void(const std::filesystem::path&)> progress;
+    /// Optional cancellation check, called between entries. Returning true
+    /// stops the traversal; callers treat a truncated result as cancelled.
+    std::function<bool()> should_cancel;
 };
 
 // A problem encountered while scanning. Scans continue after these are

@@ -1,9 +1,11 @@
 #include "dupli/gui/result_view.hpp"
 
+#include "dupli/gui/preview_dialog.hpp"
+#include "dupli/gui/theme.hpp"
 #include "dupli/gui/wx_utils.hpp"
 
+#include <wx/dcbuffer.h>
 #include <wx/sizer.h>
-#include <wx/splitter.h>
 
 #include <algorithm>
 #include <string>
@@ -14,22 +16,11 @@ namespace gui {
 
 namespace {
 
-// A tree with hundreds of thousands of nodes would freeze the UI. Each section
-// renders a bounded number of nodes and says so honestly rather than silently
-// dropping results; the full list is always available in the saved report.
-constexpr size_t kMaxGroupsPerSection = 500;
-constexpr size_t kMaxItemsPerGroup = 500;
-
-// Tree nodes carry their own detail text, which keeps the selection handler free
-// of any state and guarantees the details always match the visible node.
-class ResultItemData : public wxTreeItemData {
-public:
-    explicit ResultItemData(wxString details) : m_details(std::move(details)) {}
-    const wxString& details() const { return m_details; }
-
-private:
-    wxString m_details;
-};
+// Building an unbounded number of widgets would freeze the UI. The saved report
+// always contains everything, so the view caps its own output and says so.
+constexpr size_t kMaxGroups = 400;
+constexpr size_t kMaxUniqueRows = 1200;
+constexpr size_t kMaxReportGroups = 300;
 
 const ReportCategory* find_category(const Report& report, const std::string& id) {
     for (const auto& category : report.categories) {
@@ -38,12 +29,95 @@ const ReportCategory* find_category(const Report& report, const std::string& id)
     return nullptr;
 }
 
-wxString review_suffix(bool requires_review) {
-    return requires_review ? "  [review required]" : wxString();
-}
-
+wxString size_text(uintmax_t bytes) { return format_bytes(bytes); }
 
 } // namespace
+
+/// One line of text split into before/match/after labels. The match is bold and
+/// highlighted; the separate labels keep the row readable by screen readers
+/// (AT-SPI can see each piece of text) instead of an owner-drawn panel with no
+/// accessible content.
+class FilterLabel : public wxPanel {
+public:
+    FilterLabel(wxWindow* parent, const wxString& text, const wxColour& colour,
+                std::function<void()> on_click = {})
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE),
+          m_text(text),
+          m_colour(colour),
+          m_onClick(std::move(on_click)) {
+        SetBackgroundColour(theme::kFieldBg);
+        SetForegroundColour(colour);
+        SetName(text);
+        SetToolTip(text);
+
+        auto* sizer = new wxBoxSizer(wxHORIZONTAL);
+        m_before = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        m_hit = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        m_after = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        sizer->Add(m_before, 0, wxALIGN_CENTER_VERTICAL);
+        sizer->Add(m_hit, 0, wxALIGN_CENTER_VERTICAL);
+        sizer->Add(m_after, 0, wxALIGN_CENTER_VERTICAL);
+        SetSizer(sizer);
+
+        if (m_onClick) {
+            for (wxWindow* window : {static_cast<wxWindow*>(this), static_cast<wxWindow*>(m_before),
+                                     static_cast<wxWindow*>(m_hit),
+                                     static_cast<wxWindow*>(m_after)}) {
+                window->SetCursor(wxCursor(wxCURSOR_HAND));
+                window->Bind(wxEVT_LEFT_UP, [this](wxMouseEvent&) { m_onClick(); });
+            }
+        }
+        update_parts();
+    }
+
+    void set_needle(const wxString& needle) {
+        const wxString lower = needle.Lower();
+        if (lower == m_needle) return;
+        m_needle = lower;
+        update_parts();
+    }
+
+    void update_size() { update_parts(); }
+
+private:
+    void update_parts() {
+        const wxFont base = GetFont();
+        const int match =
+            m_needle.empty() ? wxNOT_FOUND : m_text.Lower().Find(m_needle);
+        const wxString before = match == wxNOT_FOUND
+                                    ? m_text
+                                    : m_text.Left(static_cast<size_t>(match));
+        const wxString hit = match == wxNOT_FOUND
+                                 ? wxString()
+                                 : m_text.Mid(static_cast<size_t>(match), m_needle.length());
+        const wxString after = match == wxNOT_FOUND
+                                   ? wxString()
+                                   : m_text.Mid(static_cast<size_t>(match) +
+                                                m_needle.length());
+
+        auto apply = [&](wxStaticText* label, const wxString& value, bool highlighted) {
+            label->SetLabel(value);
+            label->SetForegroundColour(highlighted ? theme::kHighlight : m_colour);
+            wxFont font = base;
+            if (highlighted) font.MakeBold();
+            label->SetFont(font);
+            label->Show(!value.empty());
+        };
+        apply(m_before, before, false);
+        apply(m_hit, hit, true);
+        apply(m_after, after, false);
+        Layout();
+        InvalidateBestSize();
+    }
+
+    wxString m_text;
+    wxColour m_colour;
+    wxString m_needle;
+    std::function<void()> m_onClick;
+    wxStaticText* m_before = nullptr;
+    wxStaticText* m_hit = nullptr;
+    wxStaticText* m_after = nullptr;
+};
 
 ResultView::ResultView(wxWindow* parent) : wxPanel(parent, wxID_ANY) {
     create_controls();
@@ -51,12 +125,12 @@ ResultView::ResultView(wxWindow* parent) : wxPanel(parent, wxID_ANY) {
 }
 
 void ResultView::create_controls() {
+    theme::apply_page(this);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    SetBackgroundColour(wxColour(30, 30, 30));
 
     m_headline = new wxStaticText(this, wxID_ANY, m_empty_message);
-    m_headline->SetForegroundColour(wxColour(205, 205, 210));
-    m_headline->Wrap(860);
+    m_headline->SetForegroundColour(theme::kText);
+    m_headline->Wrap(900);
     sizer->Add(m_headline, 0, wxALL | wxEXPAND, 6);
 
     auto* filterBar = new wxBoxSizer(wxHORIZONTAL);
@@ -75,59 +149,57 @@ void ResultView::create_controls() {
 
     filterBar->Add(new wxStaticText(this, wxID_ANY, "Filter:"), 0,
                    wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
-    m_search = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                              wxSize(220, -1));
-    m_search->SetHint("Path contains...");
-    m_search->SetToolTip("Only show entries whose path contains this text");
-    filterBar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL);
+    m_search = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(240, -1));
+    // No placeholder: the visible "Filter:" label already explains the field,
+    // and wxGTK 3.0's hint handling interfered with the entry's text buffer.
+    m_search->SetToolTip("Matching text is highlighted; the list updates as you type");
+    filterBar->Add(m_search, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    m_clearFilter = theme::secondary_button(this, wxID_ANY, "Clear");
+    m_clearFilter->SetToolTip("Remove the filter text");
+    filterBar->Add(m_clearFilter, 0, wxALIGN_CENTER_VERTICAL);
     sizer->Add(filterBar, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
 
-    // wxSplitterWindow requires both panes to be created with the splitter as
-    // their parent; creating them on `this` triggers a wxWidgets assertion and
-    // leaves the splitter uninitialised.
-    auto* splitter = new wxSplitterWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                          wxSP_LIVE_UPDATE | wxSP_3DSASH);
-    splitter->SetMinimumPaneSize(80);
-
-    m_tree = new wxTreeCtrl(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                            wxTR_DEFAULT_STYLE | wxTR_HIDE_ROOT | wxTR_SINGLE |
-                                wxTR_LINES_AT_ROOT);
-    m_tree->SetBackgroundColour(wxColour(24, 24, 26));
-    m_tree->SetForegroundColour(wxColour(225, 225, 228));
-
-    m_details = new wxTextCtrl(splitter, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                               wxDefaultSize, wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP);
-    m_details->SetBackgroundColour(wxColour(24, 24, 26));
-    m_details->SetForegroundColour(wxColour(210, 210, 215));
-
-    splitter->SplitVertically(m_tree, m_details, 560);
-    splitter->SetSashGravity(0.65);
-    sizer->Add(splitter, 1, wxEXPAND | wxALL, 6);
+    m_rowsHost = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                      wxVSCROLL | wxHSCROLL);
+    m_rowsHost->SetBackgroundColour(theme::kFieldBg);
+    m_rowsHost->SetScrollRate(12, 12);
+    m_rows = new wxBoxSizer(wxVERTICAL);
+    m_rowsHost->SetSizer(m_rows);
+    sizer->Add(m_rowsHost, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
 
     SetSizer(sizer);
 
-    m_tree->Bind(wxEVT_TREE_SEL_CHANGED, &ResultView::on_selection_changed, this);
     m_section_filter->Bind(wxEVT_CHOICE, &ResultView::on_filter_changed, this);
     m_search->Bind(wxEVT_TEXT, &ResultView::on_filter_text, this);
+    m_clearFilter->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        m_search->SetValue(wxEmptyString);
+        rebuild();
+    });
 }
 
 void ResultView::clear(const wxString& message) {
     m_scan.reset();
     m_classification.reset();
     m_report.reset();
-    m_sections.clear();
-    if (m_tree) {
-        m_tree->DeleteAllItems();
-        m_tree->AddRoot("results");
+    m_duplicateRows.clear();
+    m_uniqueRows.clear();
+    m_unchecked.clear();
+    if (m_rows) m_rows->Clear(true);
+    m_empty_message = message;
+    if (m_headline) {
+        m_headline->SetLabel(message);
+        m_headline->Wrap(900);
     }
-    if (m_details) m_details->SetValue(message);
-    if (m_headline) m_headline->SetLabel(message);
+    if (m_section_filter) m_section_filter->Enable(false);
+    if (m_search) m_search->Enable(false);
+    if (m_clearFilter) m_clearFilter->Enable(false);
+    if (m_rowsHost) {
+        m_rowsHost->Layout();
+        m_rowsHost->FitInside();
+    }
 }
 
-size_t ResultView::duplicate_group_count() const {
-    if (m_sections.empty()) return 0;
-    return m_sections.front().groups.size();
-}
+size_t ResultView::duplicate_group_count() const { return m_duplicateRows.size(); }
 
 void ResultView::show_scan(std::shared_ptr<const ScanResult> scan,
                            std::shared_ptr<const ClassificationResult> classification,
@@ -135,275 +207,459 @@ void ResultView::show_scan(std::shared_ptr<const ScanResult> scan,
     m_scan = std::move(scan);
     m_classification = std::move(classification);
     m_report = std::move(report);
-    build_sections();
+    m_unchecked.clear();
+    if (m_section_filter) m_section_filter->Enable(true);
+    if (m_search) m_search->Enable(true);
+    if (m_clearFilter) m_clearFilter->Enable(true);
+    rebuild();
+    update_headline();
+}
 
-    if (!m_report) {
-        clear("The scan did not produce a report.");
+std::vector<DuplicateGroup> ResultView::selected_duplicate_groups() const {
+    std::vector<DuplicateGroup> result;
+    for (const auto& row : m_duplicateRows) {
+        if (row.group.files.size() < 2) continue;
+        DuplicateGroup selected;
+        selected.digest_hex = row.group.digest_hex;
+        selected.size = row.group.size;
+        selected.files.push_back(row.group.files.front()); // keeper always stays
+        for (size_t index = 1; index < row.group.files.size(); ++index) {
+            const std::string key = path_to_utf8(row.group.files[index].path);
+            if (m_unchecked.find(key) == m_unchecked.end()) {
+                selected.files.push_back(row.group.files[index]);
+            }
+        }
+        if (selected.files.size() > 1) result.push_back(std::move(selected));
+    }
+    return result;
+}
+
+std::vector<ScannedEntry> ResultView::selected_unique_files() const {
+    std::vector<ScannedEntry> result;
+    for (const auto& row : m_uniqueRows) {
+        if (m_unchecked.find(path_to_utf8(row.entry.path)) == m_unchecked.end()) {
+            result.push_back(row.entry);
+        }
+    }
+    return result;
+}
+
+std::vector<std::filesystem::path> ResultView::selected_duplicate_paths() const {
+    std::vector<std::filesystem::path> result;
+    for (const auto& group : selected_duplicate_groups()) {
+        for (size_t index = 1; index < group.files.size(); ++index) {
+            result.push_back(group.files[index].path);
+        }
+    }
+    return result;
+}
+
+void ResultView::update_headline() {
+    if (!m_headline) return;
+    if (!m_scan || !m_report || !m_classification) {
+        m_headline->SetLabel(m_empty_message);
         return;
     }
     const ReportSummary& summary = m_report->summary;
-    m_headline->SetLabel(
-        format_count(summary.duplicate_groups) + " duplicate set(s) · " +
-        format_count(summary.duplicate_files) + " duplicate file(s) · " +
-        format_count(summary.unique_files) + " unique · " +
-        format_bytes(summary.reclaimable_bytes) + " reclaimable");
-    m_headline->Wrap(860);
+    uintmax_t reclaimable = 0;
+    for (const auto& group : m_classification->grouping.groups) {
+        reclaimable += group.reclaimable_bytes();
+    }
 
-    rebuild();
-    m_details->SetValue(
-        "Select a category or entry to see why it is listed, its full path and its size."
-        "\n\nA file that could not be read is never shown as unique: it is listed under "
-        "\"Unreadable entries\" so an I/O problem cannot look like a clean result.");
+    // duplicate_files counts every member of a duplicate set, including the
+    // copy that is kept, so the actionable duplicate count is the excess.
+    const size_t redundant = summary.duplicate_files > summary.duplicate_groups
+                                 ? summary.duplicate_files - summary.duplicate_groups
+                                 : 0;
+    // ASCII separators only: a narrow literal containing a non-ASCII character
+    // can be dropped entirely by wxString's locale conversion on GTK, which
+    // silently deleted whole parts of this headline.
+    wxString text = format_count(summary.files_scanned) + " file(s) found  |  " +
+                    format_count(redundant) + " duplicate(s) in " +
+                    format_count(summary.duplicate_groups) + " set(s)  |  " +
+                    format_count(summary.unique_files) + " unique  |  " +
+                    format_bytes(reclaimable) + " reclaimable";
+    if (!m_report->scan_complete) {
+        text += "  |  scan incomplete (unreadable entries listed)";
+    }
+    m_headline->SetLabel(text);
+    m_headline->Wrap(900);
+    Layout();
 }
 
-void ResultView::build_sections() {
-    m_sections.clear();
-    if (!m_scan || !m_classification || !m_report) return;
-
-    // --- Duplicate files, taken straight from the grouping step -------------
-    SectionData duplicates;
-    duplicates.title = "Duplicate files";
-    duplicates.description =
-        "Files whose complete BLAKE3 digests are identical. Names, extensions and "
-        "locations are irrelevant; the content is byte-for-byte the same.";
-    if (!m_classification->grouping.groups.empty()) {
-        duplicates.title += " (" + format_count(m_classification->grouping.groups.size()) + ")";
-        for (const auto& group : m_classification->grouping.groups) {
-            GroupData data;
-            data.title = format_count(group.files.size()) + " identical file(s), " +
-                         format_bytes(group.size) + " each";
-            data.evidence = "Identical complete content, verified by BLAKE3.";
-            data.details = "Identical complete content (BLAKE3 verified).\n"
-                           "Digest: " + fromUtf8(group.digest_hex) +
-                           "\nFile size: " + format_bytes(group.size) +
-                           "\nCopies: " + format_count(group.files.size()) +
-                           "\nReclaimable by moving all but one: " +
-                           format_bytes(group.reclaimable_bytes()) +
-                           "\n\nIdentical bytes can still serve different purposes in different "
-                           "project paths. The suggestion below is only a suggestion.";
-            for (size_t index = 0; index < group.files.size(); ++index) {
-                const ScannedEntry& file = group.files[index];
-                ItemData item;
-                item.path = wxFromPath(file.path);
-                item.note = index == 0 ? "Suggested copy to keep" : "Duplicate";
-                item.details = "Path: " + wxFromPath(file.path) +
-                               "\nRelative path: " + wxFromPath(file.relative_path) +
-                               "\nSize: " + format_bytes(file.size) +
-                               "\nSuggestion: " + item.note +
-                               "\nDigest: " + fromUtf8(group.digest_hex);
-                data.items.push_back(std::move(item));
-            }
-            duplicates.groups.push_back(std::move(data));
-            if (duplicates.groups.size() >= kMaxGroupsPerSection) break;
+void ResultView::toggle_group(DuplicateRowData& row, bool checked) {
+    // Update every duplicate in the group, including copies hidden by the live
+    // filter, then reflect the state in the checkboxes that are on screen.
+    for (size_t index = 1; index < row.group.files.size(); ++index) {
+        const std::string key = path_to_utf8(row.group.files[index].path);
+        if (checked) {
+            m_unchecked.erase(key);
+        } else {
+            m_unchecked.insert(key);
         }
     }
-    m_sections.push_back(std::move(duplicates));
-
-    // --- Unique files -------------------------------------------------------
-    SectionData unique;
-    unique.title = "Unique files (" +
-                   format_count(m_classification->grouping.unique_files.size()) + ")";
-    unique.description =
-        "Files whose complete content occurs exactly once. Files that could not be read "
-        "are listed separately and are not proven unique.";
-    if (!m_classification->grouping.unique_files.empty()) {
-        GroupData data;
-        data.title = format_count(m_classification->grouping.unique_files.size()) +
-                     " file(s) with unique content";
-        data.evidence = "Each file's BLAKE3 digest occurs exactly once in this scan.";
-        data.details = data.evidence;
-        size_t shown = 0;
-        for (const auto& file : m_classification->grouping.unique_files) {
-            if (shown++ >= kMaxItemsPerGroup) break;
-            ItemData item;
-            item.path = wxFromPath(file.path);
-            item.details = "Path: " + wxFromPath(file.path) +
-                           "\nRelative path: " + wxFromPath(file.relative_path) +
-                           "\nSize: " + format_bytes(file.size) +
-                           "\nContent digest occurs exactly once in this scan.";
-            data.items.push_back(std::move(item));
-        }
-        if (m_classification->grouping.unique_files.size() > kMaxItemsPerGroup) {
-            data.warnings.push_back(
-                "Only the first " + format_count(kMaxItemsPerGroup) +
-                " unique files are listed here; the saved report contains all of them.");
-        }
-        unique.groups.push_back(std::move(data));
+    for (auto& entry : row.duplicateChecks) {
+        entry.first->SetValue(checked);
     }
-    m_sections.push_back(std::move(unique));
+    update_headline();
+}
 
-    // --- Report-backed categories ------------------------------------------
-    struct CategorySpec {
-        const char* id;
-        const char* title;
-        const char* description;
-    };
-    const CategorySpec specs[] = {
-        {"unreadable_entries", "Unreadable entries",
-         "Entries that could not be scanned or hashed. They are not proven unique or duplicate."},
-        {"tree_duplicates", "Duplicate directory trees",
-         "Whole trees with identical relative paths and file contents."},
-        {"content_sets", "Content-set relationships",
-         "Roots holding the same files in a different layout. Not byte-identical trees."},
-        {"relative_path_conflicts", "Same relative path, different content",
-         "Entries that share a relative path but differ in content; merging would conflict."},
-        {"containers", "Special containers",
-         "Git repositories and saved web pages that must be reviewed as a unit."},
-        {"skipped_links", "Symbolic links (never followed)",
-         "Links are reported for transparency but are not scanned, copied or moved."},
-        {"excluded_entries", "Excluded entries",
-         "Entries deliberately left out by your exclusion rules or settings."},
-        {"empty_directories", "Empty directories",
-         "Directories with no entries beneath them."},
-    };
+void ResultView::open_group_details(const DuplicateGroup& group, size_t initialCopy) {
+    if (group.files.empty()) return;
+    std::vector<PreviewEntry> entries;
+    for (size_t index = 0; index < group.files.size(); ++index) {
+        const ScannedEntry& file = group.files[index];
+        PreviewEntry entry;
+        entry.path = file.path;
+        entry.note = index == 0 ? "Suggested copy to keep" : "Duplicate";
+        entry.details = "Path: " + wxFromPath(file.path) +
+                        "\nRelative path: " + wxFromPath(file.relative_path) +
+                        "\nSize: " + format_bytes(file.size) +
+                        "\nRole: " + entry.note +
+                        "\nDigest: " + fromUtf8(group.digest_hex) +
+                        "\n\nIdentical bytes can still serve different purposes in different "
+                        "project paths. The suggestion is only a suggestion; untick anything "
+                        "you want to keep.";
+        entries.push_back(std::move(entry));
+    }
 
-    for (const auto& spec : specs) {
-        const ReportCategory* category = find_category(*m_report, spec.id);
-        if (!category || category->groups.empty()) continue;
-
-        SectionData section;
-        section.title = fromUtf8(spec.title) + " (" + format_count(category->groups.size()) + ")";
-        section.description = fromUtf8(spec.description);
-        for (const auto& group : category->groups) {
-            if (section.groups.size() >= kMaxGroupsPerSection) break;
-            GroupData data;
-            data.title = fromUtf8(group.title);
-            data.evidence = fromUtf8(group.evidence);
-            data.requires_review = group.requires_review;
-            data.details = data.evidence;
-            if (!group.digest.empty()) data.details += "\nDigest: " + fromUtf8(group.digest);
-            if (group.requires_review) data.details += "\nThis item needs review before it is changed.";
-            for (const auto& warning : group.warnings) {
-                data.warnings.push_back(fromUtf8(warning));
-                data.details += "\nWarning: " + fromUtf8(warning);
-            }
-            for (const auto& entry : group.items) {
-                ItemData item;
-                item.path = fromUtf8(entry.path);
-                item.note = fromUtf8(entry.note);
-                item.details = "Path: " + fromUtf8(entry.path);
-                if (!entry.relative_path.empty()) {
-                    item.details += "\nRelative path: " + fromUtf8(entry.relative_path);
+    DetailsDialog dialog(
+        this, "Duplicate details", std::move(entries), initialCopy, true,
+        [this, group](std::vector<std::filesystem::path>) {
+            // Honour the ticks in the main list: the keeper always stays, and a
+            // duplicate the user unticked must not be acted on from here.
+            DuplicateGroup selected;
+            selected.digest_hex = group.digest_hex;
+            selected.size = group.size;
+            if (!group.files.empty()) selected.files.push_back(group.files.front());
+            for (size_t index = 1; index < group.files.size(); ++index) {
+                if (m_unchecked.find(path_to_utf8(group.files[index].path)) == m_unchecked.end()) {
+                    selected.files.push_back(group.files[index]);
                 }
-                item.details += "\nSize: " + format_bytes(entry.size);
-                if (!entry.note.empty()) item.details += "\nNote: " + fromUtf8(entry.note);
-                data.items.push_back(std::move(item));
             }
-            section.groups.push_back(std::move(data));
-        }
-        m_sections.push_back(std::move(section));
-    }
+            if (selected.files.size() > 1 && m_dedupeHandler) {
+                m_dedupeHandler({selected});
+            }
+        });
+    dialog.ShowModal();
 }
 
-bool ResultView::group_matches(const GroupData& group, const wxString& needle) const {
-    if (needle.empty()) return true;
-    if (group.title.Lower().Contains(needle)) return true;
-    for (const auto& item : group.items) {
-        if (item.path.Lower().Contains(needle)) return true;
-        if (item.note.Lower().Contains(needle)) return true;
+void ResultView::open_details(const std::vector<std::filesystem::path>& paths,
+                              const wxString& title, size_t initialCopy, bool duplicates) {
+    std::vector<PreviewEntry> entries;
+    for (const auto& path : paths) {
+        PreviewEntry entry;
+        entry.path = path;
+        entry.note = duplicates ? "Duplicate" : "Entry";
+        entry.details = "Path: " + wxFromPath(path);
+        if (m_classification) {
+            for (const auto& file : m_classification->grouping.unique_files) {
+                if (file.path == path) {
+                    entry.note = "Unique file";
+                    entry.details += "\nRelative path: " + wxFromPath(file.relative_path) +
+                                     "\nSize: " + format_bytes(file.size);
+                    break;
+                }
+            }
+            for (const auto& file : m_classification->grouping.unreadable_files) {
+                if (file.path == path) {
+                    entry.note = "Unreadable entry";
+                    entry.details += "\nError: " + fromUtf8(file.error);
+                    break;
+                }
+            }
+        }
+        entries.push_back(std::move(entry));
     }
-    return false;
+    if (entries.empty()) return;
+    DetailsDialog dialog(this, title, std::move(entries), initialCopy, duplicates, {});
+    dialog.ShowModal();
 }
 
 void ResultView::rebuild() {
-    m_tree->Freeze();
-    m_tree->DeleteAllItems();
-    const wxTreeItemId root = m_tree->AddRoot("results");
+    if (!m_rows || !m_scan || !m_classification || !m_report) return;
 
-    if (m_sections.empty() || !m_scan) {
-        m_tree->Thaw();
-        return;
-    }
+    m_rows->Clear(true);
+    m_duplicateRows.clear();
+    m_uniqueRows.clear();
+    m_rowsHost->Freeze();
 
     const int selected = m_section_filter ? m_section_filter->GetSelection() : 0;
     const wxString needle =
         m_search && !m_search->GetValue().empty() ? m_search->GetValue().Lower() : wxString();
-
-    // Keep the filter list in the same order as the sections built above, so a
-    // specific filter never hides "other" findings silently.
-    auto section_visible = [selected](size_t index, const wxString& title) {
-        switch (selected) {
-        case 0: return true;                    // Everything
-        case 1: return index == 0;              // Duplicate files
-        case 2: return title.StartsWith("Duplicate directory trees");
-        case 3: return title.StartsWith("Unique files");
-        case 4: return title.StartsWith("Unreadable entries");
-        default: return index > 2;              // Other findings
-        }
+    auto matches = [&needle](const wxString& text) {
+        return needle.empty() || text.Lower().Contains(needle);
+    };
+    auto add_header = [this](const wxString& text, const wxColour& colour) {
+        auto* label = new FilterLabel(m_rowsHost, text, colour);
+        wxFont font = label->GetFont();
+        font.MakeBold();
+        font.SetPointSize(font.GetPointSize() + 1);
+        label->SetFont(font);
+        label->update_size();
+        m_rows->Add(label, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6);
     };
 
-    size_t visible_sections = 0;
-    for (size_t index = 0; index < m_sections.size(); ++index) {
-        const SectionData& section = m_sections[index];
-        if (!section_visible(index, section.title)) continue;
+    size_t renderedSections = 0;
 
-        std::vector<const GroupData*> matching;
-        for (const auto& group : section.groups) {
-            if (group_matches(group, needle)) matching.push_back(&group);
+    // --- Duplicate files ---------------------------------------------------
+    const bool wantDuplicates = selected == 0 || selected == 1;
+    if (wantDuplicates && !m_classification->grouping.groups.empty()) {
+        size_t groups = 0;
+        size_t renderedGroups = 0;
+        for (const auto& group : m_classification->grouping.groups) {
+            ++groups;
         }
-        if (matching.empty()) continue;
 
-        auto* section_details = new ResultItemData(section.description);
-        const wxTreeItemId section_item =
-            m_tree->AppendItem(root, section.title, -1, -1, section_details);
-        m_tree->SetItemBold(section_item, true);
-        m_tree->SetItemTextColour(section_item, wxColour(235, 235, 240));
-        ++visible_sections;
+        add_header("Duplicate files (" + format_count(groups) + ")", theme::kText);
+        ++renderedSections;
 
-        size_t rendered = 0;
-        for (const GroupData* group : matching) {
-            if (rendered >= kMaxGroupsPerSection) {
-                m_tree->AppendItem(section_item,
-                                   "... and " + format_count(matching.size() - rendered) +
-                                       " more group(s); save the report to see all of them");
+        for (const auto& group : m_classification->grouping.groups) {
+            if (renderedGroups >= kMaxGroups) {
+                add_header("... and " + format_count(groups - renderedGroups) +
+                               " more set(s); use Workspace > Save report to see all",
+                           theme::kMuted);
                 break;
             }
-            ++rendered;
-            wxString group_label = group->title;
-            if (group->requires_review) group_label += review_suffix(true);
-
-            wxString group_details = group->details;
-            if (group_details.empty()) group_details = group->evidence;
-            const wxTreeItemId group_item =
-                m_tree->AppendItem(section_item, group_label, -1, -1,
-                                   new ResultItemData(group_details));
-            if (group->requires_review) m_tree->SetItemTextColour(group_item, wxColour(240, 200, 120));
-
-            size_t item_count = 0;
-            for (const auto& item : group->items) {
-                if (item_count++ >= kMaxItemsPerGroup) {
-                    m_tree->AppendItem(group_item,
-                                       "... and " + format_count(group->items.size() - item_count + 1) +
-                                           " more entry/entries");
+            bool groupMatches = needle.empty();
+            for (const auto& file : group.files) {
+                if (matches(wxFromPath(file.path))) {
+                    groupMatches = true;
                     break;
                 }
-                wxString label = item.path;
-                if (!item.note.empty()) label += "  (" + item.note + ")";
-                m_tree->AppendItem(group_item, label, -1, -1, new ResultItemData(item.details));
             }
-            m_tree->Expand(group_item);
+            if (!groupMatches) continue;
+            ++renderedGroups;
+
+            DuplicateRowData data;
+            data.group = group;
+
+            auto* groupRow = new wxPanel(m_rowsHost, wxID_ANY);
+            groupRow->SetBackgroundColour(theme::kFieldBg);
+            auto* groupSizer = new wxBoxSizer(wxHORIZONTAL);
+            data.groupCheck = new wxCheckBox(groupRow, wxID_ANY, wxEmptyString);
+            data.groupCheck->SetName("Include every duplicate in this set");
+            data.groupCheck->SetToolTip("Include every duplicate in this set");
+            data.groupCheck->SetValue(true);
+            groupSizer->Add(data.groupCheck, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+            wxString title = format_count(group.files.size()) + " identical file(s), " +
+                             format_bytes(group.size) + " each  -  " +
+                             format_bytes(group.reclaimable_bytes()) + " reclaimable";
+            auto* titleLabel = new FilterLabel(groupRow, title, theme::kText);
+            titleLabel->set_needle(needle);
+            groupSizer->Add(titleLabel, 0, wxALIGN_CENTER_VERTICAL);
+            groupRow->SetSizer(groupSizer);
+            m_rows->Add(groupRow, 0, wxLEFT | wxRIGHT | wxTOP, 8);
+
+            bool anyUnchecked = false;
+            for (size_t index = 0; index < group.files.size(); ++index) {
+                const ScannedEntry& file = group.files[index];
+                const bool keeper = index == 0;
+                if (!keeper && m_unchecked.find(path_to_utf8(file.path)) != m_unchecked.end()) {
+                    anyUnchecked = true;
+                }
+                if (!matches(wxFromPath(file.path))) continue;
+
+                auto* row = new wxPanel(m_rowsHost, wxID_ANY);
+                row->SetBackgroundColour(theme::kFieldBg);
+                auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
+                if (keeper) {
+                    rowSizer->AddSpacer(26);
+                } else {
+                    auto* check = new wxCheckBox(row, wxID_ANY, wxEmptyString);
+                    const std::string key = path_to_utf8(file.path);
+                    check->SetName("Include " + key);
+                    check->SetToolTip("Include " + wxFromPath(file.path));
+                    check->SetValue(m_unchecked.find(key) == m_unchecked.end());
+                    data.duplicateChecks.emplace_back(check, key);
+                    rowSizer->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+                }
+                wxString label = wxFromPath(file.path);
+                if (keeper) label += "   (suggested copy to keep)";
+                const wxColour colour = keeper ? theme::kKeepGreen : theme::kDuplicateOrange;
+                auto* pathLabel = new FilterLabel(
+                    row, label, colour,
+                    [this, group, keeper, index] {
+                        open_group_details(group, keeper ? 0 : index - 1);
+                    });
+                pathLabel->set_needle(needle);
+                rowSizer->Add(pathLabel, 0, wxALIGN_CENTER_VERTICAL);
+                row->SetSizer(rowSizer);
+                m_rows->Add(row, 0, wxLEFT | wxRIGHT, 12);
+
+                if (!keeper) {
+                    wxCheckBox* check = data.duplicateChecks.back().first;
+                    const std::string key = data.duplicateChecks.back().second;
+                    check->Bind(wxEVT_CHECKBOX, [this, check, key](wxCommandEvent&) {
+                        if (check->IsChecked()) {
+                            m_unchecked.erase(key);
+                        } else {
+                            m_unchecked.insert(key);
+                        }
+                        update_headline();
+                    });
+                }
+            }
+
+            data.groupCheck->SetValue(!anyUnchecked);
+
+            // Bind through the vector index: the vector can reallocate while
+            // later groups are built, so a reference to this local would dangle.
+            const size_t groupIndex = m_duplicateRows.size();
+            data.groupCheck->Bind(wxEVT_CHECKBOX, [this, groupIndex](wxCommandEvent& event) {
+                if (groupIndex < m_duplicateRows.size()) {
+                    toggle_group(m_duplicateRows[groupIndex], event.IsChecked());
+                }
+            });
+            m_duplicateRows.push_back(std::move(data));
         }
-        m_tree->Expand(section_item);
     }
 
-    if (visible_sections == 0 && !needle.empty()) {
-        m_tree->AppendItem(root, "No entries match \"" + m_search->GetValue() + "\"");
-    }
-    m_tree->Thaw();
-}
+    // --- Unique files ------------------------------------------------------
+    const bool wantUnique = selected == 0 || selected == 3;
+    if (wantUnique && !m_classification->grouping.unique_files.empty()) {
+        const size_t total = m_classification->grouping.unique_files.size();
+        add_header("Unique files (" + format_count(total) + ")", theme::kText);
+        ++renderedSections;
+        size_t shown = 0;
+        for (const auto& file : m_classification->grouping.unique_files) {
+            if (shown >= kMaxUniqueRows) {
+                add_header("... and " + format_count(total - shown) +
+                               " more unique file(s); save the report to list them all",
+                           theme::kMuted);
+                break;
+            }
+            if (!matches(wxFromPath(file.path))) continue;
+            ++shown;
 
-void ResultView::show_details_for(const wxTreeItemId& item) {
-    if (!item.IsOk()) return;
-    auto* data = dynamic_cast<ResultItemData*>(m_tree->GetItemData(item));
-    if (data) {
-        m_details->SetValue(data->details());
-    } else {
-        m_details->SetValue(m_tree->GetItemText(item));
-    }
-}
+            auto* row = new wxPanel(m_rowsHost, wxID_ANY);
+            row->SetBackgroundColour(theme::kFieldBg);
+            auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
+            auto* check = new wxCheckBox(row, wxID_ANY, wxEmptyString);
+            const std::string key = path_to_utf8(file.path);
+            check->SetName("Include " + key);
+            check->SetToolTip("Include " + wxFromPath(file.path));
+            check->SetValue(m_unchecked.find(key) == m_unchecked.end());
+            rowSizer->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+            auto* label = new FilterLabel(row, wxFromPath(file.path) + "   (" +
+                                                   format_bytes(file.size) + ")",
+                                          theme::kUniqueBlue,
+                                          [this, file] {
+                                              open_details({file.path}, "Unique file details", 0,
+                                                           false);
+                                          });
+            label->set_needle(needle);
+            rowSizer->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+            row->SetSizer(rowSizer);
+            m_rows->Add(row, 0, wxLEFT | wxRIGHT, 12);
 
-void ResultView::on_selection_changed(wxTreeEvent& event) {
-    show_details_for(event.GetItem());
+            UniqueRowData unique;
+            unique.entry = file;
+            unique.check = check;
+            m_uniqueRows.push_back(unique);
+            check->Bind(wxEVT_CHECKBOX, [this, check, key](wxCommandEvent&) {
+                if (check->IsChecked()) {
+                    m_unchecked.erase(key);
+                } else {
+                    m_unchecked.insert(key);
+                }
+            });
+        }
+    }
+
+    // --- Unreadable entries ------------------------------------------------
+    const bool wantUnreadable = selected == 0 || selected == 4;
+    if (wantUnreadable && !m_classification->grouping.unreadable_files.empty()) {
+        add_header("Unreadable entries (" +
+                       format_count(m_classification->grouping.unreadable_files.size()) + ")",
+                   theme::kUnreadableRed);
+        ++renderedSections;
+        for (const auto& file : m_classification->grouping.unreadable_files) {
+            if (!matches(wxFromPath(file.path))) continue;
+            auto* label = new FilterLabel(
+                m_rowsHost, wxFromPath(file.path) + "   -   " + fromUtf8(file.error),
+                theme::kUnreadableRed,
+                [this, file] { open_details({file.path}, "Unreadable entry", 0, false); });
+            label->set_needle(needle);
+            m_rows->Add(label, 0, wxLEFT | wxRIGHT, 14);
+        }
+    }
+
+    // --- Report-backed categories -----------------------------------------
+    if (m_report) {
+        const bool wantTrees = selected == 0 || selected == 2;
+        const bool wantOther = selected == 0 || selected == 5;
+        struct Spec {
+            const char* id;
+            const char* title;
+            bool trees;
+        };
+        const Spec specs[] = {
+            {"tree_duplicates", "Duplicate directory trees", true},
+            {"content_sets", "Content-set relationships", false},
+            {"relative_path_conflicts", "Same relative path, different content", false},
+            {"containers", "Special containers", false},
+            {"skipped_links", "Symbolic links (never followed)", false},
+            {"excluded_entries", "Excluded entries", false},
+            {"empty_directories", "Empty directories", false},
+            {"unreadable_entries", "Reported unreadable entries", false},
+        };
+        for (const auto& spec : specs) {
+            if (spec.trees && !wantTrees) continue;
+            if (!spec.trees && !wantOther) continue;
+            if (std::string(spec.id) == "unreadable_entries") continue; // shown above
+            const ReportCategory* category = find_category(*m_report, spec.id);
+            if (!category || category->groups.empty()) continue;
+
+            add_header(fromUtf8(spec.title) + " (" + format_count(category->groups.size()) + ")",
+                       spec.trees ? theme::kDuplicateOrange : theme::kText);
+            ++renderedSections;
+
+            size_t rendered = 0;
+            for (const auto& group : category->groups) {
+                if (rendered >= kMaxReportGroups) break;
+                bool groupMatches = needle.empty() || matches(fromUtf8(group.title)) ||
+                                    matches(fromUtf8(group.evidence));
+                for (const auto& item : group.items) {
+                    if (matches(fromUtf8(item.path))) groupMatches = true;
+                }
+                if (!groupMatches) continue;
+                ++rendered;
+
+                auto* titleLabel = new FilterLabel(
+                    m_rowsHost, fromUtf8(group.title) + "   -   " + fromUtf8(group.evidence),
+                    theme::kText);
+                titleLabel->set_needle(needle);
+                m_rows->Add(titleLabel, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+
+                for (const auto& item : group.items) {
+                    if (!matches(fromUtf8(item.path))) continue;
+                    const wxColour colour = spec.trees ? theme::kDuplicateOrange
+                                                       : theme::kMuted;
+                    auto* label = new FilterLabel(
+                        m_rowsHost, fromUtf8(item.path) +
+                                        (item.note.empty() ? wxString()
+                                                           : "   (" + fromUtf8(item.note) + ")"),
+                        colour, [this, item] {
+                            open_details({std::filesystem::path(item.path)},
+                                         "Entry details", 0, false);
+                        });
+                    label->set_needle(needle);
+                    m_rows->Add(label, 0, wxLEFT | wxRIGHT, 26);
+                }
+            }
+        }
+    }
+
+    if (renderedSections == 0) {
+        const wxString text = needle.empty() ? wxString("No results in this category.")
+                                             : "No entries match \"" + m_search->GetValue() + "\".";
+        add_header(text, theme::kMuted);
+    }
+
+    m_rowsHost->Layout();
+    m_rowsHost->FitInside();
+    m_rowsHost->Thaw();
 }
 
 void ResultView::on_filter_changed(wxCommandEvent&) { rebuild(); }

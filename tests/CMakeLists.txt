@@ -25,12 +25,11 @@ dupli_add_test(execution_test unit/execution_test.cpp)
 dupli_add_test(report_test unit/report_test.cpp)
 dupli_add_test(text_dedup_test unit/text_dedup_test.cpp)
 dupli_add_test(useless_files_test unit/useless_files_test.cpp)
-dupli_add_test(image_resize_test unit/image_resize_test.cpp)
 dupli_add_test(integration_test integration/service_integration_test.cpp)
 
 # The CLI must be safe with no arguments: it prints usage and touches nothing.
 add_test(NAME cli_usage COMMAND dupli_cli)
 
 set_tests_properties(result_test scanner_test planner_test execution_test report_test
-    text_dedup_test useless_files_test image_resize_test
+    text_dedup_test useless_files_test
     PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

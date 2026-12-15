@@ -373,11 +373,55 @@ std::vector<std::string> split_sentences(const std::string& utf8_text,
     std::vector<std::string> sentences;
 
     auto emit = [&](size_t begin, size_t end) {
+        if (end <= begin) return;
         const std::string raw = text.substr(begin, end - begin);
         const std::string prepared = prepare_sentence_text(raw, policy);
         if (prepared.empty()) return; // Blank lines never become sentences.
         sentences.push_back(prepared);
     };
+
+    // Explicit start/end markers: one sentence per block, even across lines.
+    // Text outside a block is handled by the selected line/punctuation rule, so
+    // a file may mix structured records with ordinary lines.
+    const bool marker_mode = !policy.start_marker.empty() && !policy.end_marker.empty();
+
+    auto emit_lines = [&](size_t begin, size_t end) {
+        size_t line_start = begin;
+        while (line_start <= end) {
+            const size_t newline = text.find('\n', line_start);
+            const size_t line_end = (newline == std::string::npos || newline > end) ? end : newline;
+            emit(line_start, line_end);
+            if (newline == std::string::npos || newline >= end) break;
+            line_start = newline + 1;
+        }
+    };
+
+    if (marker_mode) {
+        size_t position = 0;
+        while (position < text.size()) {
+            const size_t start_marker = text.find(policy.start_marker, position);
+            if (start_marker == std::string::npos) {
+                emit_lines(position, text.size());
+                break;
+            }
+            if (start_marker > position) emit_lines(position, start_marker);
+
+            const size_t body_start = start_marker + policy.start_marker.size();
+            const size_t end_marker = text.find(policy.end_marker, body_start);
+            const size_t block_end = end_marker == std::string::npos
+                                         ? text.size()
+                                         : end_marker + policy.end_marker.size();
+            if (block_end > start_marker) emit(start_marker, block_end);
+            position = block_end;
+        }
+        return sentences;
+    }
+
+    // Default: every non-empty line is a sentence. It ends where the line ends.
+    if (policy.line_mode && !policy.punctuation_mode) {
+        emit_lines(0, text.size());
+        return sentences;
+    }
 
     size_t i = 0;
     size_t start = 0;

@@ -1,27 +1,25 @@
 # GUI target: configured only when the top-level CMakeLists found wxWidgets.
 #
 # Every translation unit used by the window is listed explicitly. The earlier
-# draft widgets (duplicate_files_tab / scan_thread / taskhistory_panel) were
-# replaced by scan_tab / operation_thread / history_tab and are no longer built.
+# draft widgets (duplicate_files_tab / scan_thread / taskhistory_panel /
+# taskmanager) were replaced by scan_tab and operation_thread and are not built.
 add_executable(dupli_gui
     main.cpp
+    app_icon.cpp
     mainframe.cpp
     async_task.cpp
     platform_paths.cpp
     settings.cpp
     logger.cpp
-    taskmanager.cpp
     file_dialog_helper.cpp
+    workspace.cpp
     operation_thread.cpp
-    plan_dialog.cpp
+    preview_dialog.cpp
     result_view.cpp
     scan_tab.cpp
-    history_tab.cpp
     settings_tab.cpp
     unique_sentences_tab.cpp
     useless_files_tab.cpp
-    resize_images_tab.cpp
-    image_codec_wx.cpp
 )
 
 target_include_directories(dupli_gui PRIVATE

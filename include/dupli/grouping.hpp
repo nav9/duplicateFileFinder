@@ -3,6 +3,7 @@
 #include "dupli/filesystem.hpp"
 #include "dupli/hasher.hpp"
 #include "dupli/scanner.hpp"
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -46,8 +47,9 @@ public:
 
     /// Hash every readable regular file and split the results into duplicate
     /// groups, unique files and unreadable files. Never classifies a failed read
-    /// as unique.
-    GroupingResult group(const std::vector<ScannedEntry>& files, size_t buffer_size = 64 * 1024);
+    /// as unique. `progress` is called with each file path about to be hashed.
+    GroupingResult group(const std::vector<ScannedEntry>& files, size_t buffer_size = 64 * 1024,
+                         const std::function<void(const std::filesystem::path&)>& progress = {});
 
     /// Legacy view used by earlier tests: only the duplicate groups.
     struct Group {

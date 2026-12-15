@@ -6,14 +6,16 @@
 
 namespace dupli {
 
-GroupingResult DuplicateGrouper::group(const std::vector<ScannedEntry>& files,
-                                       size_t buffer_size) {
+GroupingResult DuplicateGrouper::group(
+    const std::vector<ScannedEntry>& files, size_t buffer_size,
+    const std::function<void(const std::filesystem::path&)>& progress) {
     GroupingResult result;
     std::map<std::string, std::vector<ScannedEntry>> by_digest;
     std::map<std::string, uintmax_t> size_by_digest;
 
     for (const auto& file : files) {
         if (!file.is_file || file.excluded) continue;
+        if (progress) progress(file.path);
         if (!file.error.empty()) {
             // The scanner already knows this entry could not be inspected. It must
             // be reported as unreadable, never silently dropped (dropping it would

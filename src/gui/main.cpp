@@ -11,6 +11,11 @@
 class DupliApp : public wxApp {
 public:
     bool OnInit() override {
+        // The application name becomes the window class on GTK, which is how a
+        // taskbar panel matches a running window to its installed launcher and
+        // therefore to the installed icon.
+        SetAppName("dupli_gui");
+        SetAppDisplayName("Duplicate Manager");
         wxInitAllImageHandlers();
         auto* frame = new dupli::gui::DupliMainFrame("Duplicate Manager");
         frame->Show(true);

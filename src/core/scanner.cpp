@@ -162,6 +162,12 @@ Result<ScanResult> Scanner::scan(const ScanOptions& options) const {
         Pending current = std::move(stack.back());
         stack.pop_back();
 
+        if (options.progress) options.progress(current.path);
+        if (options.should_cancel && options.should_cancel()) {
+            result.complete = false;
+            break;
+        }
+
         if (options.max_entries != 0 && result.entries.size() >= options.max_entries) {
             result.truncated = true;
             result.complete = false;

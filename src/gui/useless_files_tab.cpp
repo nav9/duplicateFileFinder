@@ -3,34 +3,358 @@
 #include "dupli/gui/async_task.hpp"
 #include "dupli/gui/file_dialog_helper.hpp"
 #include "dupli/gui/operation_thread.hpp"
-#include "dupli/gui/plan_dialog.hpp"
 #include "dupli/gui/settings.hpp"
+#include "dupli/gui/theme.hpp"
 #include "dupli/gui/wx_utils.hpp"
 #include "dupli/real_filesystem.hpp"
 
+#include <wx/checkbox.h>
+#include <wx/dcbuffer.h>
+#include <wx/listbox.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
 #include <wx/statbox.h>
+#include <wx/textctrl.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
 #include <utility>
 
 namespace dupli {
 namespace gui {
 
-UselessFilesTab::UselessFilesTab(wxWindow* parent)
-    : wxScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL) {
-    SetBackgroundColour(wxColour(45, 45, 48));
-    SetScrollRate(0, 12);
-    create_controls();
-    reload_settings();
-    update_controls();
+namespace {
+
+wxBitmap transport_bitmap(bool pause) {
+    wxBitmap bitmap(16, 16, 32);
+    wxMemoryDC dc(bitmap);
+    dc.SetBackground(wxBrush(theme::kPanelBg));
+    dc.Clear();
+    dc.SetBrush(wxBrush(theme::kText));
+    dc.SetPen(*wxTRANSPARENT_PEN);
+    if (pause) {
+        dc.DrawRectangle(4, 3, 3, 10);
+        dc.DrawRectangle(9, 3, 3, 10);
+    } else {
+        wxPoint triangle[3] = {wxPoint(5, 3), wxPoint(12, 8), wxPoint(5, 13)};
+        dc.DrawPolygon(3, triangle);
+    }
+    dc.SelectObject(wxNullBitmap);
+    return bitmap;
 }
 
-void UselessFilesTab::reload_settings() {
-    Settings& settings = Settings::getInstance();
-    m_customPatterns->SetValue(fromUtf8(settings.useless_custom_patterns));
-    m_includeHidden->SetValue(settings.show_hidden_entries);
+/// Folder list for the useless-file search. Changes save immediately.
+class UselessFoldersDialog : public wxDialog {
+public:
+    UselessFoldersDialog(wxWindow* parent, std::vector<std::string>& roots, bool& includeHidden,
+                         bool& crossBoundaries, std::function<void()> onChanged)
+        : wxDialog(parent, wxID_ANY, "Folders to search", wxDefaultPosition, wxSize(700, 560),
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+          m_roots(roots),
+          m_includeHidden(includeHidden),
+          m_crossBoundaries(crossBoundaries),
+          m_onChanged(std::move(onChanged)) {
+        theme::apply_page(this);
+        auto* outer = new wxBoxSizer(wxVERTICAL);
+        outer->Add(theme::page_title(this, "Folders to search"), 0, wxALL, 12);
+        outer->Add(theme::hint(this, "Changes save immediately. Symlinks are never followed."), 0,
+                   wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+
+        m_list = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 220));
+        theme::apply_field(m_list);
+        outer->Add(m_list, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        auto* add = theme::secondary_button(this, wxID_ANY, "Add folder...");
+        auto* remove = new wxButton(this, wxID_ANY, "Remove");
+        auto* clear = new wxButton(this, wxID_ANY, "Clear");
+        row->Add(add, 0, wxRIGHT, 6);
+        row->Add(remove, 0, wxRIGHT, 6);
+        row->Add(clear, 0);
+        outer->Add(row, 0, wxALL, 12);
+
+        auto* options = new wxStaticBoxSizer(theme::group_box(this, "Traversal"), wxVERTICAL);
+        auto* optionsParent = options->GetStaticBox();
+        auto* hidden = new wxCheckBox(optionsParent, wxID_ANY, "Include hidden files and folders");
+        hidden->SetValue(includeHidden);
+        auto* cross =
+            new wxCheckBox(optionsParent, wxID_ANY, "Cross filesystem/mount boundaries");
+        cross->SetValue(crossBoundaries);
+        options->Add(hidden, 0, wxALL, 6);
+        options->Add(cross, 0, wxALL, 6);
+        outer->Add(options, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* footer = new wxBoxSizer(wxHORIZONTAL);
+        footer->AddStretchSpacer(1);
+        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
+        outer->Add(footer, 0, wxEXPAND | wxALL, 12);
+        SetSizer(outer);
+        theme::apply_dark_labels(this);
+        SetMinSize(wxSize(560, 480));
+        CentreOnParent();
+        refresh();
+
+        add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const std::string path =
+                FileDialogHelper::ShowBrowseFolderDialog(this, "Choose a folder to search");
+            if (path.empty()) return;
+            if (std::find(m_roots.begin(), m_roots.end(), path) != m_roots.end()) return;
+            m_roots.push_back(path);
+            refresh();
+            if (m_onChanged) m_onChanged();
+        });
+        remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const int selection = m_list->GetSelection();
+            if (selection == wxNOT_FOUND || static_cast<size_t>(selection) >= m_roots.size()) {
+                return;
+            }
+            m_roots.erase(m_roots.begin() + selection);
+            refresh();
+            if (m_onChanged) m_onChanged();
+        });
+        clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            m_roots.clear();
+            refresh();
+            if (m_onChanged) m_onChanged();
+        });
+        hidden->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& event) {
+            m_includeHidden = event.IsChecked();
+            if (m_onChanged) m_onChanged();
+        });
+        cross->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& event) {
+            m_crossBoundaries = event.IsChecked();
+            if (m_onChanged) m_onChanged();
+        });
+    }
+
+private:
+    void refresh() {
+        m_list->Clear();
+        for (const auto& path : m_roots) m_list->Append(fromUtf8(path));
+    }
+
+    std::vector<std::string>& m_roots;
+    bool& m_includeHidden;
+    bool& m_crossBoundaries;
+    std::function<void()> m_onChanged;
+    wxListBox* m_list = nullptr;
+};
+
+/// Presets, custom globs and the quarantine folder. Every change is applied and
+/// saved immediately; Close is the only button.
+class UselessPolicyDialog : public wxDialog {
+public:
+    UselessPolicyDialog(wxWindow* parent, std::vector<bool>& enabled, std::string& custom,
+                        std::string& destination, std::function<void()> onChanged)
+        : wxDialog(parent, wxID_ANY, "File policy", wxDefaultPosition, wxSize(820, 700),
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+          m_enabled(enabled),
+          m_custom(custom),
+          m_destination(destination),
+          m_onChanged(std::move(onChanged)) {
+        theme::apply_page(this);
+        auto* outer = new wxBoxSizer(wxVERTICAL);
+        outer->Add(theme::page_title(this, "File policy"), 0, wxALL, 12);
+        outer->Add(theme::hint(this, "Patterns match file names only; they are globs, never shell "
+                                     "commands. Every change saves immediately."),
+                   0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+
+        auto* scroll = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 320),
+                                            wxVSCROLL | wxBORDER_NONE);
+        theme::apply_page(scroll);
+        scroll->SetScrollRate(0, 12);
+        auto* inner = new wxBoxSizer(wxVERTICAL);
+
+        const auto& presets = builtin_useless_patterns();
+        m_enabled.resize(presets.size(), false);
+        const UselessPatternGroup groups[] = {UselessPatternGroup::Windows,
+                                              UselessPatternGroup::MacOs,
+                                              UselessPatternGroup::Linux,
+                                              UselessPatternGroup::CrossPlatform};
+        for (UselessPatternGroup group : groups) {
+            bool heading_done = false;
+            for (size_t index = 0; index < presets.size(); ++index) {
+                const auto& preset = presets[index];
+                if (preset.group != group) continue;
+                if (!heading_done) {
+                    auto* heading = new wxStaticText(scroll, wxID_ANY, fromUtf8(to_string(group)));
+                    heading->SetFont(theme::section_font(scroll));
+                    heading->SetForegroundColour(theme::kText);
+                    inner->Add(heading, 0, wxLEFT | wxRIGHT | wxTOP, 8);
+                    heading_done = true;
+                }
+                auto* check = new wxCheckBox(
+                    scroll, wxID_ANY, fromUtf8(preset.pattern + "  -  " + preset.label));
+                check->SetValue(m_enabled[index]);
+                wxString tooltip = fromUtf8(preset.description);
+                if (!preset.warning.empty()) tooltip += "\n\nCAUTION: " + fromUtf8(preset.warning);
+                check->SetToolTip(tooltip);
+                check->SetForegroundColour(theme::kText);
+                inner->Add(check, 0, wxLEFT | wxRIGHT | wxTOP, 16);
+                check->Bind(wxEVT_CHECKBOX, [this, index](wxCommandEvent& event) {
+                    if (index < m_enabled.size()) m_enabled[index] = event.IsChecked();
+                    if (m_onChanged) m_onChanged();
+                });
+            }
+        }
+        scroll->SetSizer(inner);
+        outer->Add(scroll, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* customBox =
+            new wxStaticBoxSizer(theme::group_box(this, "Custom patterns"), wxVERTICAL);
+        auto* customParent = customBox->GetStaticBox();
+        auto* customRow = new wxBoxSizer(wxHORIZONTAL);
+        m_customField = new wxTextCtrl(customParent, wxID_ANY, fromUtf8(custom));
+        m_customField->SetHint("e.g. *.log, mytemp*, .cache-*");
+        auto* help = theme::help_button(
+            customParent, "Pattern syntax",
+            "Patterns match the file name, not the path:\n\n  *.tmp    any name ending in .tmp\n  "
+            ".bash*   any name starting with .bash\n  a?c      exactly one character between a and "
+            "c\n\nCommas separate patterns. A pattern containing a path separator is rejected.");
+        customRow->Add(m_customField, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+        customRow->Add(help, 0, wxALIGN_CENTER_VERTICAL);
+        customBox->Add(customRow, 0, wxEXPAND | wxALL, 6);
+        m_problem = theme::hint(customParent);
+        customBox->Add(m_problem, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
+        outer->Add(customBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* destinationBox =
+            new wxStaticBoxSizer(theme::group_box(this, "Quarantine folder"), wxVERTICAL);
+        auto* destinationParent = destinationBox->GetStaticBox();
+        auto* destinationRow = new wxBoxSizer(wxHORIZONTAL);
+        m_destinationField = new wxTextCtrl(destinationParent, wxID_ANY, fromUtf8(destination),
+                                            wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+        theme::apply_field(m_destinationField);
+        auto* browse = theme::secondary_button(destinationParent, wxID_ANY, "Choose folder...");
+        destinationRow->Add(m_destinationField, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+        destinationRow->Add(browse, 0, wxALIGN_CENTER_VERTICAL);
+        destinationBox->Add(destinationRow, 0, wxEXPAND | wxALL, 6);
+        outer->Add(destinationBox, 0, wxEXPAND | wxALL, 12);
+
+        auto* footer = new wxBoxSizer(wxHORIZONTAL);
+        footer->AddStretchSpacer(1);
+        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
+        outer->Add(footer, 0, wxEXPAND | wxALL, 12);
+        SetSizer(outer);
+        theme::apply_dark_labels(this);
+        SetMinSize(wxSize(640, 520));
+        CentreOnParent();
+
+        validate();
+        m_customField->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
+            m_custom = toUtf8(m_customField->GetValue().Strip(wxString::both));
+            validate();
+            if (m_onChanged) m_onChanged();
+        });
+        browse->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            const std::string path =
+                FileDialogHelper::ShowBrowseFolderDialog(this, "Choose the quarantine folder");
+            if (path.empty()) return;
+            m_destination = path;
+            m_destinationField->SetValue(fromUtf8(path));
+            if (m_onChanged) m_onChanged();
+        });
+    }
+
+private:
+    void validate() {
+        const auto parsed = parse_useless_pattern_list(m_custom);
+        if (parsed.problems.empty()) {
+            m_problem->SetLabel(wxEmptyString);
+            m_problem->SetForegroundColour(theme::kMuted);
+            return;
+        }
+        wxString text;
+        for (const auto& problem : parsed.problems) text += fromUtf8(problem) + " ";
+        m_problem->SetLabel(text);
+        m_problem->SetForegroundColour(theme::kUnreadableRed);
+    }
+
+    std::vector<bool>& m_enabled;
+    std::string& m_custom;
+    std::string& m_destination;
+    std::function<void()> m_onChanged;
+    wxTextCtrl* m_customField = nullptr;
+    wxTextCtrl* m_destinationField = nullptr;
+    wxStaticText* m_problem = nullptr;
+};
+
+/// Pick the quarantined files to restore. Undo never overwrites an existing file.
+class UndoQuarantineDialog : public wxDialog {
+public:
+    UndoQuarantineDialog(wxWindow* parent, const std::vector<QuarantinedEntry>& entries,
+                         std::function<void(std::vector<QuarantinedEntry>)> onUndo)
+        : wxDialog(parent, wxID_ANY, "Undo quarantine", wxDefaultPosition, wxSize(820, 540),
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+          m_entries(entries),
+          m_onUndo(std::move(onUndo)) {
+        theme::apply_page(this);
+        auto* outer = new wxBoxSizer(wxVERTICAL);
+        outer->Add(theme::page_title(this, "Restore quarantined files"), 0, wxALL, 12);
+        outer->Add(theme::hint(this, "Tick the files to move back to their original paths. An "
+                                     "existing file is never overwritten."),
+                   0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+
+        m_list = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 300));
+        theme::apply_field(m_list);
+        for (size_t index = 0; index < m_entries.size(); ++index) {
+            m_list->Append(wxFromPath(m_entries[index].source) + "   <-   " +
+                           wxFromPath(m_entries[index].destination));
+            m_list->Check(static_cast<unsigned int>(index), true);
+        }
+        outer->Add(m_list, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* footer = new wxBoxSizer(wxHORIZONTAL);
+        auto* undo = theme::primary_button(this, wxID_ANY, "Restore selected");
+        footer->Add(undo, 0, wxRIGHT, 8);
+        footer->AddStretchSpacer(1);
+        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
+        outer->Add(footer, 0, wxEXPAND | wxALL, 12);
+        SetSizer(outer);
+        theme::apply_dark_labels(this);
+        SetMinSize(wxSize(640, 420));
+        CentreOnParent();
+
+        undo->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            std::vector<QuarantinedEntry> selected;
+            for (unsigned int index = 0; index < m_list->GetCount(); ++index) {
+                if (m_list->IsChecked(index) && index < m_entries.size()) {
+                    selected.push_back(m_entries[index]);
+                }
+            }
+            if (selected.empty()) return;
+            if (m_onUndo) m_onUndo(std::move(selected));
+            EndModal(wxID_OK);
+        });
+    }
+
+private:
+    std::vector<QuarantinedEntry> m_entries;
+    std::function<void(std::vector<QuarantinedEntry>)> m_onUndo;
+    wxCheckListBox* m_list = nullptr;
+};
+
+bool path_is_inside(const std::filesystem::path& parent, const std::filesystem::path& child) {
+    const std::filesystem::path normal_parent = parent.lexically_normal();
+    const std::filesystem::path normal_child = child.lexically_normal();
+    auto parent_it = normal_parent.begin();
+    for (auto child_it = normal_child.begin(); child_it != normal_child.end();
+         ++child_it, ++parent_it) {
+        if (parent_it == normal_parent.end()) return true;
+        if (*parent_it != *child_it) return false;
+    }
+    return parent_it == normal_parent.end();
+}
+
+} // namespace
+
+UselessFilesTab::UselessFilesTab(wxWindow* parent) : wxPanel(parent, wxID_ANY) {
+    theme::apply_page(this);
+    m_presetEnabled.assign(builtin_useless_patterns().size(), false);
+    create_controls();
+    m_workspace = WorkspaceStore::most_recent();
+    apply_workspace(m_workspace);
 }
 
 UselessFilesTab::~UselessFilesTab() {
@@ -39,181 +363,138 @@ UselessFilesTab::~UselessFilesTab() {
         delete m_task;
         m_task = nullptr;
     }
+    if (m_operation) {
+        m_operation->Cancel();
+        m_operation->Wait();
+        delete m_operation;
+        m_operation = nullptr;
+    }
 }
 
 void UselessFilesTab::create_controls() {
     auto* outer = new wxBoxSizer(wxVERTICAL);
 
-    auto* title = new wxStaticText(
-        this, wxID_ANY, "Useless Files - find generated cache files and move them to quarantine");
-    wxFont titleFont = title->GetFont();
-    titleFont.MakeBold();
-    titleFont.SetPointSize(titleFont.GetPointSize() + 1);
-    title->SetFont(titleFont);
-    title->SetForegroundColour(wxColour(235, 235, 240));
-    outer->Add(title, 0, wxALL, 8);
-
-    auto* explanation = new wxStaticText(
-        this, wxID_ANY,
-        "Patterns match the file name only; they are globs, never shell commands or regular "
-        "expressions. Nothing is deleted: the files you tick are moved to the quarantine folder "
-        "you choose, preserving their relative paths, and every move is journaled so it can be "
-        "undone from the Task History tab. Files that changed or cannot be read are skipped.");
-    explanation->SetForegroundColour(wxColour(200, 200, 205));
-    explanation->Wrap(1000);
-    outer->Add(explanation, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 8);
-
-    // --- Folders ---------------------------------------------------------
-    auto* foldersBox = new wxStaticBoxSizer(wxVERTICAL, this, "Folders to search");
-    auto* foldersParent = foldersBox->GetStaticBox();
-    m_roots = new wxListBox(foldersParent, wxID_ANY, wxDefaultPosition, wxSize(-1, 90));
-    m_roots->SetBackgroundColour(wxColour(28, 28, 30));
-    m_roots->SetForegroundColour(wxColour(225, 225, 228));
-    foldersBox->Add(m_roots, 1, wxEXPAND | wxALL, 4);
-    auto* folderButtons = new wxBoxSizer(wxHORIZONTAL);
-    m_addRoot = new wxButton(foldersParent, wxID_ANY, "Add folder...");
-    m_removeRoot = new wxButton(foldersParent, wxID_ANY, "Remove");
-    m_clearRoots = new wxButton(foldersParent, wxID_ANY, "Clear");
-    folderButtons->Add(m_addRoot, 0, wxALL, 2);
-    folderButtons->Add(m_removeRoot, 0, wxALL, 2);
-    folderButtons->Add(m_clearRoots, 0, wxALL, 2);
-    m_includeHidden = new wxCheckBox(foldersParent, wxID_ANY, "Include hidden files and folders");
-    m_includeHidden->SetValue(true);
-    m_crossBoundaries = new wxCheckBox(foldersParent, wxID_ANY,
-                                       "Cross filesystem/mount boundaries");
-    folderButtons->Add(m_includeHidden, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 12);
-    folderButtons->Add(m_crossBoundaries, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    foldersBox->Add(folderButtons, 0, wxEXPAND, 2);
-    outer->Add(foldersBox, 1, wxEXPAND | wxALL, 8);
-
-    // --- Patterns --------------------------------------------------------
-    auto* patternsBox = new wxStaticBoxSizer(wxVERTICAL, this, "What counts as a useless file");
-    auto* patternsParent = patternsBox->GetStaticBox();
-    const auto& presets = builtin_useless_patterns();
-
-    // Four OS-labelled columns so a folder copied from another OS is handled
-    // too. Every preset is opt-in by checkbox, and risky metadata is unchecked.
-    auto* columns = new wxBoxSizer(wxHORIZONTAL);
-    const UselessPatternGroup groups[] = {UselessPatternGroup::Windows,
-                                         UselessPatternGroup::MacOs,
-                                         UselessPatternGroup::Linux,
-                                         UselessPatternGroup::CrossPlatform};
-    for (UselessPatternGroup group : groups) {
-        auto* column = new wxStaticBoxSizer(wxVERTICAL, patternsParent, fromUtf8(to_string(group)));
-        for (const auto& preset : presets) {
-            if (preset.group != group) continue;
-            auto* check = new wxCheckBox(column->GetStaticBox(), wxID_ANY,
-                                         fromUtf8(preset.pattern + "  -  " + preset.label));
-            check->SetValue(preset.default_enabled);
-            wxString tooltip = fromUtf8(preset.description);
-            if (!preset.warning.empty()) tooltip += "\n\nCAUTION: " + fromUtf8(preset.warning);
-            check->SetToolTip(tooltip);
-            column->Add(check, 0, wxALL, 2);
-            m_presetChecks.push_back(check);
-        }
-        columns->Add(column, 1, wxEXPAND | wxALL, 2);
-    }
-    patternsBox->Add(columns, 0, wxEXPAND, 2);
-
-    auto* customRow = new wxBoxSizer(wxHORIZONTAL);
-    customRow->Add(new wxStaticText(patternsParent, wxID_ANY, "Custom patterns (comma separated):"),
-                   0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
-    m_customPatterns = new wxTextCtrl(patternsParent, wxID_ANY);
-    m_customPatterns->SetHint("e.g. *.log, mytemp*, .cache-*");
-    customRow->Add(m_customPatterns, 1, wxALIGN_CENTER_VERTICAL);
-    auto* patternHelp = new wxButton(patternsParent, wxID_ANY, "Pattern help");
-    customRow->Add(patternHelp, 0, wxLEFT, 6);
-    patternsBox->Add(customRow, 0, wxEXPAND | wxALL, 4);
-    outer->Add(patternsBox, 0, wxEXPAND | wxALL, 8);
-
-    // --- Destination and actions -----------------------------------------
-    auto* destinationBox = new wxStaticBoxSizer(wxVERTICAL, this, "Quarantine folder");
-    auto* destinationParent = destinationBox->GetStaticBox();
-    auto* destinationRow = new wxBoxSizer(wxHORIZONTAL);
-    m_destination = new wxTextCtrl(destinationParent, wxID_ANY);
-    m_destination->SetHint("Files are moved here; pick a folder outside the scanned roots");
-    m_browseDestination = new wxButton(destinationParent, wxID_ANY, "Browse...");
-    destinationRow->Add(m_destination, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
-    destinationRow->Add(m_browseDestination, 0, wxALIGN_CENTER_VERTICAL);
-    destinationBox->Add(destinationRow, 0, wxEXPAND | wxALL, 4);
-    destinationBox->Add(
-        new wxStaticText(destinationParent, wxID_ANY,
-                         "The destination is always excluded from the scan, so moved files are "
-                         "never picked up again in the same run."),
-        0, wxLEFT | wxRIGHT | wxBOTTOM, 4);
-    outer->Add(destinationBox, 0, wxEXPAND | wxALL, 8);
-
-    auto* actionRow = new wxBoxSizer(wxHORIZONTAL);
-    m_scan = new wxButton(this, wxID_ANY, "Scan folders");
-    m_cancel = new wxButton(this, wxID_ANY, "Cancel");
+    auto* toolbar = new wxBoxSizer(wxHORIZONTAL);
+    m_selectFolders = theme::secondary_button(this, wxID_ANY, "Select folders...");
+    m_policyButton = theme::secondary_button(this, wxID_ANY, "File policy...");
+    m_scan = theme::primary_button(this, wxID_ANY, "Scan folders");
+    m_pause = new wxButton(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(34, 28),
+                           wxBU_EXACTFIT);
+    m_pause->SetBitmap(transport_bitmap(false));
+    m_pause->SetBackgroundColour(theme::kPanelBg);
+    m_pause->SetToolTip("Pause the scan");
+    m_stop = theme::icon_button(this, wxID_ANY, wxART_CROSS_MARK, "Stop the scan",
+                                wxSize(34, 28));
+    m_undoHistory = theme::secondary_button(this, wxID_ANY, "Undo quarantined...");
     m_selectAll = new wxButton(this, wxID_ANY, "Select all");
     m_selectNone = new wxButton(this, wxID_ANY, "Select none");
-    m_quarantine = new wxButton(this, wxID_ANY, "Quarantine selected...");
-    m_undo = new wxButton(this, wxID_ANY, "Undo journaled moves...");
-    m_gauge = new wxGauge(this, wxID_ANY, 100, wxDefaultPosition, wxSize(140, -1));
-    actionRow->Add(m_scan, 0, wxALL, 3);
-    actionRow->Add(m_cancel, 0, wxALL, 3);
-    actionRow->Add(m_selectAll, 0, wxALL, 3);
-    actionRow->Add(m_selectNone, 0, wxALL, 3);
-    actionRow->Add(m_quarantine, 0, wxALL, 3);
-    actionRow->Add(m_undo, 0, wxALL, 3);
-    actionRow->Add(m_gauge, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
-    outer->Add(actionRow, 0, wxLEFT | wxRIGHT, 6);
+    m_quarantine = theme::success_button(this, wxID_ANY, "Quarantine selected");
 
-    m_status = new wxStaticText(this, wxID_ANY, "Ready. Choose folders and press Scan.");
-    m_status->SetForegroundColour(wxColour(205, 205, 210));
-    outer->Add(m_status, 0, wxALL, 8);
+    toolbar->Add(m_selectFolders, 0, wxRIGHT, 6);
+    toolbar->Add(m_policyButton, 0, wxRIGHT, 12);
+    toolbar->Add(m_scan, 0, wxRIGHT, 6);
+    toolbar->Add(m_pause, 0, wxRIGHT, 4);
+    toolbar->Add(m_stop, 0, wxRIGHT, 12);
+    toolbar->AddStretchSpacer(1);
+    toolbar->Add(m_undoHistory, 0, wxRIGHT, 12);
+    toolbar->Add(m_selectAll, 0, wxRIGHT, 4);
+    toolbar->Add(m_selectNone, 0, wxRIGHT, 4);
+    toolbar->Add(m_quarantine, 0);
+    outer->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 10);
 
-    m_summary = new wxStaticText(this, wxID_ANY, wxEmptyString);
-    m_summary->SetForegroundColour(wxColour(200, 200, 205));
-    outer->Add(m_summary, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
+    auto* statusRow = new wxBoxSizer(wxHORIZONTAL);
+    m_gauge = new wxGauge(this, wxID_ANY, 100, wxDefaultPosition, wxSize(140, 12));
+    m_status = new wxStaticText(this, wxID_ANY, "Ready. Choose folders and a file policy.",
+                                wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_MIDDLE);
+    m_status->SetForegroundColour(theme::kText);
+    m_status->SetMinSize(wxSize(120, -1));
+    statusRow->Add(m_gauge, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    statusRow->Add(m_status, 1, wxALIGN_CENTER_VERTICAL);
+    outer->Add(statusRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
 
-    m_matches = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 260));
-    m_matches->SetBackgroundColour(wxColour(28, 28, 30));
-    m_matches->SetForegroundColour(wxColour(225, 225, 228));
-    m_matches->SetToolTip("Tick the files you want moved. Nothing is selected automatically.");
-    outer->Add(m_matches, 1, wxEXPAND | wxALL, 8);
+    m_selectionSummary = theme::hint(this);
+    outer->Add(m_selectionSummary, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 10);
+
+    m_matches = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 320));
+    theme::apply_field(m_matches);
+    m_matches->SetToolTip("Every match is pre-selected. Untick anything you want to keep.");
+    outer->Add(m_matches, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
 
     SetSizer(outer);
-    // Defer the virtual-size calculation until GTK has allocated the page; doing
-    // it during construction yields zero-size scrollbars and GTK warnings.
-    CallAfter([this] { FitInside(); });
+    theme::apply_dark_labels(this);
 
-    m_addRoot->Bind(wxEVT_BUTTON, &UselessFilesTab::on_add_root, this);
-    m_removeRoot->Bind(wxEVT_BUTTON, &UselessFilesTab::on_remove_root, this);
-    m_clearRoots->Bind(wxEVT_BUTTON, &UselessFilesTab::on_clear_roots, this);
-    m_browseDestination->Bind(wxEVT_BUTTON, &UselessFilesTab::on_browse_destination, this);
+    m_selectFolders->Bind(wxEVT_BUTTON, &UselessFilesTab::on_select_folders, this);
+    m_policyButton->Bind(wxEVT_BUTTON, &UselessFilesTab::on_file_policy, this);
     m_scan->Bind(wxEVT_BUTTON, &UselessFilesTab::on_scan, this);
-    m_cancel->Bind(wxEVT_BUTTON, &UselessFilesTab::on_cancel, this);
+    m_pause->Bind(wxEVT_BUTTON, &UselessFilesTab::on_pause, this);
+    m_stop->Bind(wxEVT_BUTTON, &UselessFilesTab::on_stop, this);
     m_selectAll->Bind(wxEVT_BUTTON, &UselessFilesTab::on_select_all, this);
     m_selectNone->Bind(wxEVT_BUTTON, &UselessFilesTab::on_select_none, this);
     m_quarantine->Bind(wxEVT_BUTTON, &UselessFilesTab::on_quarantine, this);
-    m_undo->Bind(wxEVT_BUTTON, &UselessFilesTab::on_undo, this);
-    patternHelp->Bind(wxEVT_BUTTON, &UselessFilesTab::on_pattern_help, this);
+    m_undoHistory->Bind(wxEVT_BUTTON, &UselessFilesTab::on_undo_history, this);
     Bind(EVT_DUPLI_ASYNC_DONE, &UselessFilesTab::on_task_done, this);
     Bind(EVT_DUPLI_OPERATION_DONE, &UselessFilesTab::on_operation_done, this);
-    m_matches->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent&) { update_summary(); });
-    m_roots->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { update_controls(); });
+    Bind(EVT_DUPLI_OPERATION_PROGRESS, &UselessFilesTab::on_progress, this);
+    m_matches->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent&) {
+        update_selection_summary();
+        update_controls();
+    });
+
+    update_controls();
+}
+
+void UselessFilesTab::reload_settings() {}
+
+void UselessFilesTab::apply_workspace(const WorkspaceState& workspace) {
+    m_workspace = workspace;
+    m_includeHidden = workspace.useless_include_hidden;
+    m_crossBoundaries = workspace.useless_cross_boundaries;
+    m_customPatterns = workspace.useless_custom_patterns;
+    m_destination = workspace.quarantine_folder;
+    m_presetEnabled.assign(builtin_useless_patterns().size(), false);
+    for (int index : workspace.useless_presets) {
+        if (index >= 0 && static_cast<size_t>(index) < m_presetEnabled.size()) {
+            m_presetEnabled[static_cast<size_t>(index)] = true;
+        }
+    }
+    m_matches->Clear();
+    m_outcome.reset();
+    m_selectionSummary->SetLabel(wxEmptyString);
+    set_status("Ready. Choose folders and a file policy.");
+    update_controls();
+}
+
+void UselessFilesTab::persist_workspace() {
+    WorkspaceState latest = WorkspaceStore::load(m_workspace.id);
+    if (latest.id.empty()) latest = m_workspace;
+    latest.useless_roots = m_workspace.useless_roots;
+    latest.useless_include_hidden = m_includeHidden;
+    latest.useless_cross_boundaries = m_crossBoundaries;
+    latest.useless_custom_patterns = m_customPatterns;
+    latest.quarantine_folder = m_destination;
+    latest.useless_presets.clear();
+    for (size_t index = 0; index < m_presetEnabled.size(); ++index) {
+        if (m_presetEnabled[index]) latest.useless_presets.push_back(static_cast<int>(index));
+    }
+    latest.quarantined = m_workspace.quarantined;
+    (void)WorkspaceStore::save(latest);
+    m_workspace = latest;
 }
 
 std::vector<std::filesystem::path> UselessFilesTab::roots() const {
     std::vector<std::filesystem::path> result;
-    for (unsigned int index = 0; index < m_roots->GetCount(); ++index) {
-        result.push_back(pathFromWx(m_roots->GetString(index)));
-    }
+    for (const auto& path : m_workspace.useless_roots) result.push_back(path_from_utf8(path));
     return result;
 }
 
 std::vector<std::string> UselessFilesTab::selected_patterns() const {
     std::vector<std::string> patterns;
     const auto& presets = builtin_useless_patterns();
-    for (size_t index = 0; index < m_presetChecks.size() && index < presets.size(); ++index) {
-        if (m_presetChecks[index]->IsChecked()) patterns.push_back(presets[index].pattern);
+    for (size_t index = 0; index < m_presetEnabled.size() && index < presets.size(); ++index) {
+        if (m_presetEnabled[index]) patterns.push_back(presets[index].pattern);
     }
-    const auto custom = parse_useless_pattern_list(toUtf8(m_customPatterns->GetValue()));
+    const auto custom = parse_useless_pattern_list(m_customPatterns);
     patterns.insert(patterns.end(), custom.patterns.begin(), custom.patterns.end());
-    // Duplicate patterns (a preset repeated in the custom list) are harmless but
-    // would produce duplicate reasons and duplicate matches, so fold them.
     std::vector<std::string> unique;
     for (const auto& pattern : patterns) {
         if (std::find(unique.begin(), unique.end(), pattern) == unique.end()) {
@@ -223,126 +504,151 @@ std::vector<std::string> UselessFilesTab::selected_patterns() const {
     return unique;
 }
 
-void UselessFilesTab::update_controls() {
-    const bool idle = !m_busy;
-    m_addRoot->Enable(idle);
-    m_removeRoot->Enable(idle && m_roots->GetSelection() != wxNOT_FOUND);
-    m_clearRoots->Enable(idle && m_roots->GetCount() > 0);
-    m_destination->Enable(idle);
-    m_browseDestination->Enable(idle);
-    m_includeHidden->Enable(idle);
-    m_crossBoundaries->Enable(idle);
-    m_customPatterns->Enable(idle);
-    for (auto* check : m_presetChecks) check->Enable(idle);
-    m_scan->Enable(idle && m_roots->GetCount() > 0);
-    m_cancel->Enable(m_busy);
-    m_selectAll->Enable(idle && m_matches->GetCount() > 0);
-    m_selectNone->Enable(idle && m_matches->GetCount() > 0);
-    m_quarantine->Enable(idle && m_matches->GetCount() > 0);
-    m_undo->Enable(idle);
-    m_roots->Enable(idle);
-}
-
 void UselessFilesTab::set_status(const wxString& text, bool error) {
     m_status->SetLabel(text);
-    m_status->SetForegroundColour(error ? wxColour(250, 150, 150) : wxColour(205, 205, 210));
+    m_status->SetForegroundColour(error ? theme::kUnreadableRed : theme::kText);
 }
 
-void UselessFilesTab::on_add_root(wxCommandEvent&) {
-    const std::string path = FileDialogHelper::ShowBrowseFolderDialog(this, "Choose a folder to search");
-    if (path.empty()) return;
-    for (unsigned int index = 0; index < m_roots->GetCount(); ++index) {
-        if (pathFromWx(m_roots->GetString(index)) == pathFromWx(fromUtf8(path))) {
-            wxMessageBox("That folder is already in the list.", "Already added",
-                         wxOK | wxICON_INFORMATION, this);
-            return;
+void UselessFilesTab::update_controls() {
+    const bool idle = !m_busy;
+    const bool scanning = m_busy && m_pending == Pending::Scan;
+    const unsigned int count = m_matches->GetCount();
+    unsigned int checked = 0;
+    for (unsigned int index = 0; index < count; ++index) {
+        if (m_matches->IsChecked(index)) ++checked;
+    }
+
+    m_selectFolders->Enable(idle);
+    m_policyButton->Enable(idle);
+    theme::set_action_enabled(m_scan, idle);
+    m_pause->Show(scanning);
+    m_stop->Show(scanning);
+    m_pause->SetBitmap(transport_bitmap(!m_gate->paused.load()));
+    m_pause->SetToolTip(m_gate->paused.load() ? "Resume the scan" : "Pause the scan");
+    m_gauge->Show(m_busy);
+
+    m_selectAll->Show(count > 0 && checked < count);
+    m_selectNone->Show(count > 0 && checked > 0);
+    m_quarantine->Show(count > 0 && checked > 0);
+    theme::set_success_enabled(m_quarantine, idle && count > 0 && checked > 0);
+    m_undoHistory->Show(!m_workspace.quarantined.empty());
+    m_undoHistory->Enable(idle);
+    Layout();
+}
+
+void UselessFilesTab::update_selection_summary() {
+    if (!m_outcome || !m_outcome->ok) {
+        m_selectionSummary->SetLabel(wxEmptyString);
+        return;
+    }
+    unsigned int checked = 0;
+    uintmax_t bytes = 0;
+    for (unsigned int index = 0; index < m_matches->GetCount(); ++index) {
+        if (!m_matches->IsChecked(index)) continue;
+        ++checked;
+        if (index < m_outcome->result.matches.size()) {
+            bytes += m_outcome->result.matches[index].entry.size;
         }
     }
-    m_roots->Append(fromUtf8(path));
+    m_selectionSummary->SetLabel(
+        wxString::Format("%u of %u file(s) selected", checked, m_matches->GetCount()) + " (" +
+        format_bytes(bytes) + "). Total found: " + format_bytes(m_outcome->result.total_bytes) +
+        ".");
+}
+
+void UselessFilesTab::on_select_folders(wxCommandEvent&) {
+    if (m_busy) return;
+    const std::vector<std::string> before = m_workspace.useless_roots;
+    UselessFoldersDialog dialog(
+        this, m_workspace.useless_roots, m_includeHidden, m_crossBoundaries, [this] {
+            persist_workspace();
+            m_matches->Clear();
+            m_outcome.reset();
+            m_selectionSummary->SetLabel(wxEmptyString);
+            update_controls();
+        });
+    dialog.ShowModal();
+    persist_workspace();
+    if (before != m_workspace.useless_roots) {
+        m_matches->Clear();
+        m_outcome.reset();
+        m_selectionSummary->SetLabel(wxEmptyString);
+        set_status("Folders changed. Scan again.");
+    }
     update_controls();
 }
 
-void UselessFilesTab::on_remove_root(wxCommandEvent&) {
-    const int selection = m_roots->GetSelection();
-    if (selection == wxNOT_FOUND) return;
-    m_roots->Delete(static_cast<unsigned int>(selection));
+void UselessFilesTab::on_file_policy(wxCommandEvent&) {
+    if (m_busy) return;
+    UselessPolicyDialog dialog(
+        this, m_presetEnabled, m_customPatterns, m_destination, [this] { persist_workspace(); });
+    dialog.ShowModal();
+    persist_workspace();
+    m_matches->Clear();
+    m_outcome.reset();
+    m_selectionSummary->SetLabel(wxEmptyString);
+    set_status("File policy saved. Scan folders to list the current matches.");
     update_controls();
-}
-
-void UselessFilesTab::on_clear_roots(wxCommandEvent&) {
-    m_roots->Clear();
-    update_controls();
-}
-
-void UselessFilesTab::on_browse_destination(wxCommandEvent&) {
-    const std::string path =
-        FileDialogHelper::ShowBrowseFolderDialog(this, "Choose the quarantine folder");
-    if (path.empty()) return;
-    m_destination->SetValue(fromUtf8(path));
-}
-
-void UselessFilesTab::on_pattern_help(wxCommandEvent&) {
-    wxMessageBox(
-        "Patterns match the file name, not the path, and are not shell commands:\n\n"
-        "  Thumbs.db     an exact name\n"
-        "  .bashrc       a hidden name (the leading dot is part of the name)\n"
-        "  *.tmp         any name ending in .tmp\n"
-        "  .bash*        any name starting with .bash\n"
-        "  *_cache       any name ending with _cache\n"
-        "  a?c           exactly one character between a and c\n\n"
-        "Commas separate patterns. Literal commas cannot be escaped in this version. "
-        "Matching ignores ASCII letter case by default, because the same presets must work on "
-        "Windows/macOS filesystems. A pattern containing a path separator is rejected: use the "
-        "folder list to limit where the scan looks. Symlinks and reparse points are never "
-        "traversed or moved.",
-        "Pattern syntax", wxOK | wxICON_INFORMATION, this);
 }
 
 void UselessFilesTab::on_scan(wxCommandEvent&) {
     if (m_busy) return;
-    if (roots().empty()) {
-        wxMessageBox("Add at least one folder to search.", "No folders", wxOK | wxICON_INFORMATION,
-                     this);
-        return;
+    if (m_workspace.useless_roots.empty()) {
+        wxCommandEvent unused;
+        on_select_folders(unused);
+        if (m_workspace.useless_roots.empty()) return;
     }
-    const auto custom = parse_useless_pattern_list(toUtf8(m_customPatterns->GetValue()));
+
+    const auto custom = parse_useless_pattern_list(m_customPatterns);
     if (!custom.problems.empty()) {
-        wxString text = "These custom patterns are invalid and were not used:\n";
-        for (const auto& problem : custom.problems) text += "\n• " + fromUtf8(problem);
+        wxString text = "These custom patterns are invalid:\n";
+        for (const auto& problem : custom.problems) text += "\n- " + fromUtf8(problem);
         wxMessageBox(text, "Invalid patterns", wxOK | wxICON_ERROR, this);
         return;
     }
     const auto patterns = selected_patterns();
     if (patterns.empty()) {
-        wxMessageBox("Tick at least one preset or enter a custom pattern.", "No patterns",
-                     wxOK | wxICON_INFORMATION, this);
+        wxMessageBox("Choose at least one file policy preset or enter a custom pattern.",
+                     "No patterns", wxOK | wxICON_INFORMATION, this);
+        wxCommandEvent unused;
+        on_file_policy(unused);
         return;
     }
 
     ScanOptions options;
     options.roots = roots();
-    options.include_hidden = m_includeHidden->IsChecked();
-    options.cross_filesystem_boundaries = m_crossBoundaries->IsChecked();
-    const std::filesystem::path destination = pathFromWx(
-        m_destination->GetValue().Strip(wxString::both));
-    if (!destination.empty()) options.excludes.push_back(destination);
+    options.include_hidden = m_includeHidden;
+    options.cross_filesystem_boundaries = m_crossBoundaries;
+    if (!m_destination.empty()) options.excludes.push_back(path_from_utf8(m_destination));
     options.max_entries = 500000;
+
+    m_gate = std::make_shared<ScanGate>();
+    auto gate = m_gate;
+    wxEvtHandler* sink = this;
+    options.progress = [gate, sink](const std::filesystem::path& path) {
+        gate->wait();
+        if (gate->cancelled.load()) return;
+        auto* event = new wxThreadEvent(EVT_DUPLI_OPERATION_PROGRESS);
+        event->SetString(wxFromPath(path));
+        wxQueueEvent(sink, event);
+    };
+    options.should_cancel = [gate] { return gate->cancelled.load(); };
 
     auto outcome = std::make_shared<ScanOutcome>();
     m_outcome = outcome;
     m_pending = Pending::Scan;
-    m_cancelFlag->store(false);
     m_busy = true;
+    m_matches->Clear();
+    m_selectionSummary->SetLabel(wxEmptyString);
     set_status("Scanning for matching files...");
     m_gauge->Pulse();
     update_controls();
 
-    auto cancel = m_cancelFlag;
-    m_task = new AsyncTask(this, [outcome, options, patterns, cancel] {
+    m_task = new AsyncTask(this, [outcome, options, patterns, gate] {
         RealFileSystem fs;
         UselessFileScanner scanner(fs);
         auto scanned = scanner.scan(options, patterns);
-        if (cancel && cancel->load()) {
+        if (gate->cancelled.load()) {
             outcome->cancelled = true;
             return;
         }
@@ -363,10 +669,28 @@ void UselessFilesTab::on_scan(wxCommandEvent&) {
     }
 }
 
-void UselessFilesTab::on_cancel(wxCommandEvent&) {
+void UselessFilesTab::on_pause(wxCommandEvent&) {
+    if (!m_gate || !m_busy || m_pending != Pending::Scan) return;
+    if (m_gate->paused.load()) {
+        m_gate->resume();
+        set_status("Scanning...");
+    } else {
+        m_gate->pause();
+        set_status("Paused. Press play to resume.");
+    }
+    update_controls();
+}
+
+void UselessFilesTab::on_stop(wxCommandEvent&) {
+    if (!m_gate || !m_busy || m_pending != Pending::Scan) return;
+    m_gate->cancel();
+    set_status("Stopping at the next file...");
+}
+
+void UselessFilesTab::on_progress(wxThreadEvent& event) {
     if (!m_busy) return;
-    m_cancelFlag->store(true);
-    set_status("Cancelling... the current folder traversal must finish before the scan stops.");
+    const wxString path = event.GetString();
+    if (!path.empty()) set_status("Searching: " + path);
 }
 
 void UselessFilesTab::on_task_done(wxThreadEvent&) {
@@ -387,54 +711,67 @@ void UselessFilesTab::on_task_done(wxThreadEvent&) {
     const Pending pending = m_pending;
     m_pending = Pending::None;
     m_busy = false;
-    update_controls();
 
     if (pending == Pending::Scan) {
-        if (!m_outcome) return;
-        if (m_outcome->cancelled) {
-            set_status("Scan cancelled. Nothing was changed.");
-            return;
+        if (m_outcome) {
+            if (m_outcome->cancelled) {
+                set_status("Scan stopped. Nothing was changed.");
+            } else if (!m_outcome->ok) {
+                set_status("Scan failed: " + fromUtf8(m_outcome->error), true);
+                wxMessageBox("The folder scan failed:\n" + fromUtf8(m_outcome->error),
+                             "Scan failed", wxOK | wxICON_ERROR, this);
+            } else {
+                apply_scan();
+            }
         }
-        if (!m_outcome->ok) {
-            set_status("Scan failed: " + fromUtf8(m_outcome->error), true);
-            wxMessageBox("The folder scan failed:\n" + fromUtf8(m_outcome->error), "Scan failed",
-                         wxOK | wxICON_ERROR, this);
-            return;
-        }
-        apply_scan();
+        update_controls();
         return;
     }
 
     if (pending == Pending::Plan) {
-        if (!m_planOutcome) return;
-        if (!m_planOutcome->ok || !m_planOutcome->plan) {
+        if (!m_planOutcome || !m_planOutcome->ok || !m_planOutcome->plan) {
             set_status("The quarantine plan could not be built.", true);
-            wxMessageBox("The plan could not be built:\n" + fromUtf8(m_planOutcome->error),
-                         "Planning failed", wxOK | wxICON_ERROR, this);
+            if (m_planOutcome) {
+                wxMessageBox("The plan could not be built:\n" + fromUtf8(m_planOutcome->error),
+                             "Planning failed", wxOK | wxICON_ERROR, this);
+            }
+            update_controls();
             return;
         }
-        PlanDialog dialog(
-            this, m_planOutcome->plan,
-            "After applying, use \"Undo journaled moves...\" or the Task History tab to move the "
-            "files back. Undo refuses to overwrite a file that appeared at an original path in "
-            "the meantime.");
-        if (dialog.ShowModal() != wxID_OK || !dialog.applyRequested()) {
-            set_status("Plan closed without applying it. Nothing was changed.");
+        const auto plan = m_planOutcome->plan;
+        const wxString question =
+            "Move " + format_count(plan->actions.size()) + " file(s) to:\n" +
+            wxFromPath(path_from_utf8(m_destination)) +
+            "\n\nEvery source is re-verified before it is moved. Nothing is deleted, relative "
+            "paths are preserved, and an existing file is never overwritten.";
+        if (Settings::getInstance().confirmations_enabled &&
+            wxMessageBox(question, "Quarantine files", wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION,
+                         this) != wxYES) {
+            set_status("Quarantine cancelled. Nothing was changed.");
+            update_controls();
             return;
         }
 
         OperationRequest request;
         request.kind = OperationKind::Execute;
-        request.plan = m_planOutcome->plan;
-        request.approvals = dialog.approvals();
-        request.journal_path = Settings::getInstance().journalPath();
+        request.plan = plan;
+        for (const auto& action : plan->actions) {
+            if (!action.requires_approval) continue;
+            Approval approval;
+            approval.action_id = action.id;
+            approval.source = path_to_utf8(action.source);
+            approval.expected_digest = action.expected_digest;
+            request.approvals.push_back(std::move(approval));
+        }
+        request.journal_path = m_workspace.journal_path();
         m_busy = true;
         m_gauge->Pulse();
-        set_status("Applying the plan: re-verifying each file before moving it...");
+        set_status("Quarantining: re-verifying each file before moving it...");
         update_controls();
-        auto* thread = new OperationThread(this, std::move(request));
-        if (thread->Run() != wxTHREAD_NO_ERROR) {
-            delete thread;
+        m_operation = new OperationThread(this, std::move(request));
+        if (m_operation->Run() != wxTHREAD_NO_ERROR) {
+            delete m_operation;
+            m_operation = nullptr;
             m_busy = false;
             set_status("Could not start the background executor; nothing was changed.", true);
             update_controls();
@@ -444,65 +781,45 @@ void UselessFilesTab::on_task_done(wxThreadEvent&) {
 
 void UselessFilesTab::apply_scan() {
     m_matches->Clear();
-    if (!m_outcome) return;
+    if (!m_outcome || !m_outcome->ok) return;
     const auto& result = m_outcome->result;
     for (const auto& match : result.matches) {
-        wxString label = wxFromPath(match.entry.path) + "  -  " +
-                         format_bytes(match.entry.size) + "  -  " + fromUtf8(match.reason);
-        m_matches->Append(label);
+        m_matches->Append(wxFromPath(match.entry.path) + "   -   " +
+                          format_bytes(match.entry.size) + "   -   " + fromUtf8(match.reason));
+        m_matches->Check(m_matches->GetCount() - 1, true);
     }
-    update_summary();
-    update_controls();
+    update_selection_summary();
 
-    wxString status = format_count(result.matches.size()) + " matching file(s) in " +
-                      format_bytes(result.total_bytes) + ".";
-    if (!result.complete) {
-        status += " The scan was NOT complete; some folders could not be read.";
-    }
+    wxString status = format_count(result.matches.size()) + " file(s) found, " +
+                      format_bytes(result.total_bytes) + " total.";
+    if (!result.complete) status += " The scan was NOT complete; some folders could not be read.";
     for (const auto& warning : result.warnings) status += " " + fromUtf8(warning);
     set_status(status, !result.complete);
-}
-
-void UselessFilesTab::update_summary() {
-    if (!m_outcome) {
-        m_summary->SetLabel(wxEmptyString);
-        return;
-    }
-    size_t checked = 0;
-    uintmax_t bytes = 0;
-    const auto& matches = m_outcome->result.matches;
-    for (unsigned int index = 0; index < m_matches->GetCount(); ++index) {
-        if (!m_matches->IsChecked(index)) continue;
-        ++checked;
-        if (index < matches.size()) bytes += matches[index].entry.size;
-    }
-    m_summary->SetLabel(wxString::Format("%zu of %zu file(s) selected (%s).", checked,
-                                         m_matches->GetCount(), format_bytes(bytes)));
+    update_controls();
 }
 
 void UselessFilesTab::on_select_all(wxCommandEvent&) {
     for (unsigned int index = 0; index < m_matches->GetCount(); ++index) {
         m_matches->Check(index, true);
     }
-    update_summary();
+    update_selection_summary();
+    update_controls();
 }
 
 void UselessFilesTab::on_select_none(wxCommandEvent&) {
     for (unsigned int index = 0; index < m_matches->GetCount(); ++index) {
         m_matches->Check(index, false);
     }
-    update_summary();
+    update_selection_summary();
+    update_controls();
 }
 
 void UselessFilesTab::on_quarantine(wxCommandEvent&) {
-    if (m_busy) return;
-    if (!m_outcome) return;
-    const std::filesystem::path destination =
-        pathFromWx(m_destination->GetValue().Strip(wxString::both));
-    if (destination.empty()) {
-        wxMessageBox("Choose the quarantine folder first.\n\nFiles are moved there, never deleted.",
-                     "Destination required", wxOK | wxICON_INFORMATION, this);
-        return;
+    if (m_busy || !m_outcome || !m_outcome->ok) return;
+    if (m_destination.empty()) {
+        wxCommandEvent unused;
+        on_file_policy(unused);
+        if (m_destination.empty()) return;
     }
 
     std::vector<std::filesystem::path> sources;
@@ -513,26 +830,11 @@ void UselessFilesTab::on_quarantine(wxCommandEvent&) {
         sources.push_back(matches[index].entry.path);
         bytes += matches[index].entry.size;
     }
-    if (sources.empty()) {
-        wxMessageBox("Tick the files you want to move.", "Nothing selected",
-                     wxOK | wxICON_INFORMATION, this);
-        return;
-    }
-
-    const wxString question =
-        "Move " + format_count(sources.size()) + " file(s) (" + format_bytes(bytes) +
-        ") to:\n" + wxFromPath(destination) +
-        "\n\nNothing is deleted. Relative paths are preserved and an existing file is never "
-        "overwritten. Each file is re-read immediately before the move; a changed file is "
-        "skipped and reported.\n\nContinue to the plan preview?";
-    if (wxMessageBox(question, "Quarantine files", wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION,
-                     this) != wxYES) {
-        return;
-    }
+    if (sources.empty()) return;
 
     UselessMoveRequest request;
     request.sources = sources;
-    request.destination = destination;
+    request.destination = path_from_utf8(m_destination);
     request.roots = roots();
     request.scan_roots = request.roots;
 
@@ -540,9 +842,10 @@ void UselessFilesTab::on_quarantine(wxCommandEvent&) {
     m_planOutcome = outcome;
     m_pending = Pending::Plan;
     m_busy = true;
-    set_status("Verifying the selected files and building the plan...");
+    set_status("Verifying " + format_count(sources.size()) + " file(s)...");
     m_gauge->Pulse();
     update_controls();
+    (void)bytes;
 
     m_task = new AsyncTask(this, [outcome, request] {
         RealFileSystem fs;
@@ -566,93 +869,151 @@ void UselessFilesTab::on_quarantine(wxCommandEvent&) {
     }
 }
 
-void UselessFilesTab::on_undo(wxCommandEvent&) {
+void UselessFilesTab::on_undo_history(wxCommandEvent&) {
     if (m_busy) return;
-    const wxString question =
-        "Reverse every change recorded in the journal, newest first?\n\n"
-        "This also affects moves made from the Duplicate Files tab. Each file is re-verified "
-        "first; an occupied original path is never overwritten, and entries that cannot be "
-        "reversed safely are skipped and reported.";
-    if (wxMessageBox(question, "Undo journaled moves",
-                     wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) {
-        return;
-    }
-    OperationRequest request;
-    request.kind = OperationKind::Undo;
-    request.journal_path = Settings::getInstance().journalPath();
-    m_busy = true;
-    set_status("Undoing journaled moves...");
+    std::vector<QuarantinedEntry> entries = m_workspace.quarantined;
+    UndoQuarantineDialog dialog(
+        this, entries, [this](std::vector<QuarantinedEntry> selected) {
+            const std::filesystem::path quarantineRoot = path_from_utf8(m_destination);
+            size_t restored = 0;
+            size_t skipped = 0;
+            wxString problems;
+            for (const auto& entry : selected) {
+                const std::filesystem::path source = path_from_utf8(entry.source);
+                const std::filesystem::path destination = path_from_utf8(entry.destination);
+                std::error_code error;
+                if (source.empty() || destination.empty() ||
+                    !std::filesystem::exists(destination, error)) {
+                    ++skipped;
+                    problems += "\nMissing: " + wxFromPath(destination);
+                    continue;
+                }
+                if (std::filesystem::exists(source, error)) {
+                    ++skipped;
+                    problems += "\nOriginal path is occupied: " + wxFromPath(source);
+                    continue;
+                }
+                if (!quarantineRoot.empty() && !path_is_inside(quarantineRoot, destination)) {
+                    ++skipped;
+                    problems += "\nRefused (outside the quarantine folder): " +
+                                wxFromPath(destination);
+                    continue;
+                }
+                std::filesystem::create_directories(source.parent_path(), error);
+                if (error) {
+                    ++skipped;
+                    problems += "\n" + fromUtf8(error.message()) + ": " +
+                                wxFromPath(source);
+                    continue;
+                }
+                std::filesystem::rename(destination, source, error);
+                if (error) {
+                    // A different filesystem cannot be renamed across; copy and
+                    // verify the size before removing the quarantined copy.
+                    std::error_code copyError;
+                    std::filesystem::copy_file(destination, source,
+                                               std::filesystem::copy_options::none, copyError);
+                    if (copyError) {
+                        ++skipped;
+                        problems += "\n" + fromUtf8(copyError.message()) + ": " +
+                                    wxFromPath(source);
+                        continue;
+                    }
+                    const auto originalSize = std::filesystem::file_size(destination, error);
+                    const auto copiedSize = std::filesystem::file_size(source, error);
+                    if (error || originalSize != copiedSize) {
+                        ++skipped;
+                        problems += "\nSize verification failed: " + wxFromPath(source);
+                        continue;
+                    }
+                    std::filesystem::remove(destination, error);
+                }
+                ++restored;
+                m_workspace.quarantined.erase(
+                    std::remove_if(m_workspace.quarantined.begin(), m_workspace.quarantined.end(),
+                                   [&entry](const QuarantinedEntry& candidate) {
+                                       return candidate.source == entry.source;
+                                   }),
+                    m_workspace.quarantined.end());
+            }
+            persist_workspace();
+            m_matches->Clear();
+            m_outcome.reset();
+            m_selectionSummary->SetLabel(wxEmptyString);
+            set_status(wxString::Format("Restored %zu file(s); %zu skipped.", restored, skipped),
+                       skipped > 0);
+            if (!problems.empty()) {
+                wxMessageBox("Some files were not restored:" + problems, "Undo quarantine",
+                             wxOK | wxICON_WARNING, this);
+            }
+            update_controls();
+        });
+    dialog.ShowModal();
     update_controls();
-    auto* thread = new OperationThread(this, std::move(request));
-    if (thread->Run() != wxTHREAD_NO_ERROR) {
-        delete thread;
-        m_busy = false;
-        set_status("Could not start the background worker.", true);
-        update_controls();
-    }
 }
 
 void UselessFilesTab::on_operation_done(wxThreadEvent& event) {
     auto payload = event.GetPayload<std::shared_ptr<OperationResult>>();
+    if (m_operation) {
+        m_operation->Wait();
+        delete m_operation;
+        m_operation = nullptr;
+    }
     m_busy = false;
     m_gauge->SetValue(0);
     update_controls();
     if (!payload) return;
     const OperationResult& result = *payload;
+    if (result.kind != OperationKind::Execute) return;
 
-    if (result.kind == OperationKind::Execute) {
-        if (!result.execution) {
-            set_status("The plan was not applied.", true);
-            wxMessageBox("The plan was not applied:\n" + fromUtf8(result.error),
-                         "Nothing was changed", wxOK | wxICON_ERROR, this);
-            return;
-        }
-        const ExecutionReport& execution = *result.execution;
-        wxString text = "Succeeded: " + format_count(execution.succeeded_count()) +
-                        "\nFailed: " + format_count(execution.failed_count()) +
-                        "\nSkipped: " + format_count(execution.skipped_count()) + "\n";
-        for (const auto& path : execution.sources_retained) {
-            text += "\nSource kept (other filesystem): " + fromUtf8(path);
-        }
-        for (const auto& error : execution.errors) text += "\nError: " + fromUtf8(error);
-        for (const auto& warning : execution.warnings) text += "\nWarning: " + fromUtf8(warning);
-        if (execution.recovery_required) {
-            text += "\n\nRECOVERY REQUIRED: inspect the Task History tab before retrying.";
-        }
-        text += "\n\nJournal: " + fromUtf8(Settings::getInstance().journalPath()) +
-                "\nUse \"Undo journaled moves...\" to reverse this.";
-        set_status(wxString::Format("Quarantine %s: %zu succeeded, %zu failed, %zu skipped.",
-                                    execution.success ? "completed" : "partially completed",
-                                    execution.succeeded_count(), execution.failed_count(),
-                                    execution.skipped_count()),
-                   !execution.success);
-        wxMessageBox(text, "Quarantine result",
-                     wxOK | (execution.success ? wxICON_INFORMATION : wxICON_WARNING), this);
-        // The listed files no longer match the disk, so the results are cleared
-        // instead of being left as a misleading "still there" list.
-        m_matches->Clear();
-        m_outcome.reset();
-        update_summary();
-        update_controls();
+    if (!result.execution) {
+        set_status("The plan was not applied.", true);
+        wxMessageBox("The plan was not applied:\n" + fromUtf8(result.error), "Nothing was changed",
+                     wxOK | wxICON_ERROR, this);
         return;
     }
+    const ExecutionReport& execution = *result.execution;
+    SystemClock clock;
+    if (m_planOutcome && m_planOutcome->plan) {
+        for (const auto& action : m_planOutcome->plan->actions) {
+            const bool completed = std::find(execution.completed_actions.begin(),
+                                             execution.completed_actions.end(),
+                                             action.id) != execution.completed_actions.end();
+            if (!completed) continue;
+            QuarantinedEntry entry;
+            entry.source = path_to_utf8(action.source);
+            entry.destination = path_to_utf8(action.destination);
+            entry.timestamp = clock.now_iso8601();
+            m_workspace.quarantined.push_back(std::move(entry));
+        }
+        persist_workspace();
+    }
 
-    if (result.kind == OperationKind::Undo) {
-        if (!result.undo) {
-            set_status("Undo failed: " + fromUtf8(result.error), true);
-            return;
-        }
-        wxString text = "Restored: " + format_count(result.undo->undone) +
-                        "\nFailed: " + format_count(result.undo->failed) +
-                        "\nSkipped: " + format_count(result.undo->skipped) + "\n";
-        for (const auto& outcome : result.undo->outcomes) {
-            if (!outcome.message.empty()) text += "\n" + fromUtf8(outcome.message);
-        }
-        set_status("Undo finished.", !result.undo->complete());
-        wxMessageBox(text, "Undo result", wxOK | wxICON_INFORMATION, this);
+    wxString text = "Succeeded: " + format_count(execution.succeeded_count()) + "\nFailed: " +
+                    format_count(execution.failed_count()) + "\nSkipped: " +
+                    format_count(execution.skipped_count()) + "\n";
+    for (const auto& path : execution.sources_retained) {
+        text += "\nSource kept (other filesystem): " + fromUtf8(path);
+    }
+    for (const auto& error : execution.errors) text += "\nError: " + fromUtf8(error);
+    for (const auto& warning : execution.warnings) text += "\nWarning: " + fromUtf8(warning);
+    text += "\n\nUse \"Undo quarantined...\" to restore any of these files.";
+    set_status("Quarantine " +
+                   wxString(execution.success ? "completed" : "partially completed") +
+                   wxString::Format(": %zu succeeded, %zu failed, %zu skipped.",
+                                    execution.succeeded_count(), execution.failed_count(),
+                                    execution.skipped_count()),
+               !execution.success);
+    wxMessageBox(text, "Quarantine result",
+                 wxOK | (execution.success ? wxICON_INFORMATION : wxICON_WARNING), this);
+
+    if (execution.succeeded_count() > 0) {
+        wxCommandEvent unused;
+        on_scan(unused);
+    } else {
         m_matches->Clear();
         m_outcome.reset();
-        update_summary();
+        update_selection_summary();
         update_controls();
     }
 }
