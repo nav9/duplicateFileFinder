@@ -29,8 +29,6 @@ const ReportCategory* find_category(const Report& report, const std::string& id)
     return nullptr;
 }
 
-wxString size_text(uintmax_t bytes) { return format_bytes(bytes); }
-
 } // namespace
 
 /// One line of text split into before/match/after labels. The match is bold and
@@ -184,6 +182,7 @@ void ResultView::clear(const wxString& message) {
     m_duplicateRows.clear();
     m_uniqueRows.clear();
     m_unchecked.clear();
+    m_sectionHeaders.clear();
     if (m_rows) m_rows->Clear(true);
     m_empty_message = message;
     if (m_headline) {
@@ -200,6 +199,63 @@ void ResultView::clear(const wxString& message) {
 }
 
 size_t ResultView::duplicate_group_count() const { return m_duplicateRows.size(); }
+
+void ResultView::add_section_header(const wxString& text, const wxColour& colour,
+                                    const wxString& helpTitle, const wxString& helpText) {
+    auto* row = new wxPanel(m_rowsHost, wxID_ANY);
+    row->SetBackgroundColour(theme::kFieldBg);
+    auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
+
+    auto* label = new FilterLabel(row, text, colour);
+    wxFont font = label->GetFont();
+    font.MakeBold();
+    font.SetPointSize(font.GetPointSize() + 1);
+    label->SetFont(font);
+    label->update_size();
+    rowSizer->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+
+    if (!helpText.empty()) {
+        auto* help = theme::help_button(row, helpTitle, helpText);
+        help->SetName("Help: " + helpTitle);
+        rowSizer->Add(help, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
+    }
+    rowSizer->AddStretchSpacer(1);
+
+    auto* up = theme::icon_button(row, wxID_ANY, wxART_GO_UP, "Previous section",
+                                  wxSize(28, theme::kButtonHeight));
+    auto* down = theme::icon_button(row, wxID_ANY, wxART_GO_DOWN, "Next section",
+                                    wxSize(28, theme::kButtonHeight));
+    up->SetName("Previous section");
+    down->SetName("Next section");
+    rowSizer->Add(up, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
+    rowSizer->Add(down, 0, wxALIGN_CENTER_VERTICAL);
+    row->SetSizer(rowSizer);
+
+    const int index = static_cast<int>(m_sectionHeaders.size());
+    m_sectionHeaders.push_back({row, up, down});
+    up->Bind(wxEVT_BUTTON, [this, index](wxCommandEvent&) { scroll_to_section(index - 1); });
+    down->Bind(wxEVT_BUTTON, [this, index](wxCommandEvent&) { scroll_to_section(index + 1); });
+    m_rows->Add(row, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM | wxEXPAND, 6);
+}
+
+void ResultView::refresh_section_arrows() {
+    for (size_t index = 0; index < m_sectionHeaders.size(); ++index) {
+        SectionHeader& header = m_sectionHeaders[index];
+        if (header.up) header.up->Enable(index > 0);
+        if (header.down) header.down->Enable(index + 1 < m_sectionHeaders.size());
+    }
+}
+
+void ResultView::scroll_to_section(int index) {
+    if (!m_rowsHost || index < 0 || static_cast<size_t>(index) >= m_sectionHeaders.size()) return;
+    wxWindow* row = m_sectionHeaders[static_cast<size_t>(index)].row;
+    if (!row) return;
+    // Scroll rate is 12 pixels per unit; scroll so the section title sits at the
+    // top edge (with a small margin) of the results area.
+    const int y = std::max(0, row->GetPosition().y - 8);
+    m_rowsHost->Scroll(0, y / 12);
+    m_rowsHost->Refresh();
+}
 
 void ResultView::show_scan(std::shared_ptr<const ScanResult> scan,
                            std::shared_ptr<const ClassificationResult> classification,
@@ -311,6 +367,7 @@ void ResultView::open_group_details(const DuplicateGroup& group, size_t initialC
         const ScannedEntry& file = group.files[index];
         PreviewEntry entry;
         entry.path = file.path;
+        entry.size = file.size;
         entry.note = index == 0 ? "Suggested copy to keep" : "Duplicate";
         entry.details = "Path: " + wxFromPath(file.path) +
                         "\nRelative path: " + wxFromPath(file.relative_path) +
@@ -325,18 +382,23 @@ void ResultView::open_group_details(const DuplicateGroup& group, size_t initialC
 
     DetailsDialog dialog(
         this, "Duplicate details", std::move(entries), initialCopy, true,
-        [this, group](std::vector<std::filesystem::path>) {
-            // Honour the ticks in the main list: the keeper always stays, and a
-            // duplicate the user unticked must not be acted on from here.
+        [this, group](std::vector<std::filesystem::path> dedupePaths) {
+            // The dialog can change which copy is kept and which copies are
+            // de-duplicated. Rebuild the group in [keeper, duplicates...] order.
+            std::set<std::string> dedupeKeys;
+            for (const auto& path : dedupePaths) dedupeKeys.insert(path_to_utf8(path));
             DuplicateGroup selected;
             selected.digest_hex = group.digest_hex;
             selected.size = group.size;
-            if (!group.files.empty()) selected.files.push_back(group.files.front());
-            for (size_t index = 1; index < group.files.size(); ++index) {
-                if (m_unchecked.find(path_to_utf8(group.files[index].path)) == m_unchecked.end()) {
-                    selected.files.push_back(group.files[index]);
+            std::vector<ScannedEntry> duplicates;
+            for (const auto& file : group.files) {
+                if (dedupeKeys.find(path_to_utf8(file.path)) != dedupeKeys.end()) {
+                    duplicates.push_back(file);
+                } else if (selected.files.empty()) {
+                    selected.files.push_back(file); // the chosen keeper
                 }
             }
+            for (auto& file : duplicates) selected.files.push_back(std::move(file));
             if (selected.files.size() > 1 && m_dedupeHandler) {
                 m_dedupeHandler({selected});
             }
@@ -351,6 +413,9 @@ void ResultView::open_details(const std::vector<std::filesystem::path>& paths,
         PreviewEntry entry;
         entry.path = path;
         entry.note = duplicates ? "Duplicate" : "Entry";
+        std::error_code size_error;
+        const uintmax_t size = std::filesystem::file_size(path, size_error);
+        if (!size_error) entry.size = size;
         entry.details = "Path: " + wxFromPath(path);
         if (m_classification) {
             for (const auto& file : m_classification->grouping.unique_files) {
@@ -382,6 +447,7 @@ void ResultView::rebuild() {
     m_rows->Clear(true);
     m_duplicateRows.clear();
     m_uniqueRows.clear();
+    m_sectionHeaders.clear();
     m_rowsHost->Freeze();
 
     const int selected = m_section_filter ? m_section_filter->GetSelection() : 0;
@@ -390,35 +456,25 @@ void ResultView::rebuild() {
     auto matches = [&needle](const wxString& text) {
         return needle.empty() || text.Lower().Contains(needle);
     };
-    auto add_header = [this](const wxString& text, const wxColour& colour) {
-        auto* label = new FilterLabel(m_rowsHost, text, colour);
-        wxFont font = label->GetFont();
-        font.MakeBold();
-        font.SetPointSize(font.GetPointSize() + 1);
-        label->SetFont(font);
-        label->update_size();
-        m_rows->Add(label, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6);
-    };
-
     size_t renderedSections = 0;
 
     // --- Duplicate files ---------------------------------------------------
     const bool wantDuplicates = selected == 0 || selected == 1;
     if (wantDuplicates && !m_classification->grouping.groups.empty()) {
-        size_t groups = 0;
+        const size_t groups = m_classification->grouping.groups.size();
         size_t renderedGroups = 0;
-        for (const auto& group : m_classification->grouping.groups) {
-            ++groups;
-        }
 
-        add_header("Duplicate files (" + format_count(groups) + ")", theme::kText);
+        add_section_header("Duplicate files (" + format_count(groups) + ")", theme::kText);
         ++renderedSections;
 
         for (const auto& group : m_classification->grouping.groups) {
             if (renderedGroups >= kMaxGroups) {
-                add_header("... and " + format_count(groups - renderedGroups) +
-                               " more set(s); use Workspace > Save report to see all",
-                           theme::kMuted);
+                auto* more = new FilterLabel(
+                    m_rowsHost,
+                    "... and " + format_count(groups - renderedGroups) +
+                        " more set(s); use Workspace > Save report to see all",
+                    theme::kMuted);
+                m_rows->Add(more, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6);
                 break;
             }
             bool groupMatches = needle.empty();
@@ -448,8 +504,26 @@ void ResultView::rebuild() {
             auto* titleLabel = new FilterLabel(groupRow, title, theme::kText);
             titleLabel->set_needle(needle);
             groupSizer->Add(titleLabel, 0, wxALIGN_CENTER_VERTICAL);
+            groupSizer->AddStretchSpacer(1);
+            // A low-emphasis link-style button at the end of each duplicate set
+            // opens the same Duplicate details window as clicking a file row.
+            auto* detailsButton = new wxButton(groupRow, wxID_ANY, "View details",
+                                               wxDefaultPosition, wxDefaultSize,
+                                               wxBU_EXACTFIT | wxBORDER_NONE);
+            detailsButton->SetBackgroundColour(theme::kFieldBg);
+            detailsButton->SetForegroundColour(theme::kAccentSoft);
+            wxFont linkFont = detailsButton->GetFont();
+            linkFont.SetUnderlined(true);
+            detailsButton->SetFont(linkFont);
+            detailsButton->SetToolTip("Open the duplicate details window for this set");
+            detailsButton->SetName("View details");
+            detailsButton->SetMinSize(wxSize(-1, 22));
+            detailsButton->Bind(wxEVT_BUTTON, [this, group](wxCommandEvent&) {
+                open_group_details(group, 0);
+            });
+            groupSizer->Add(detailsButton, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 10);
             groupRow->SetSizer(groupSizer);
-            m_rows->Add(groupRow, 0, wxLEFT | wxRIGHT | wxTOP, 8);
+            m_rows->Add(groupRow, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 8);
 
             bool anyUnchecked = false;
             for (size_t index = 0; index < group.files.size(); ++index) {
@@ -519,14 +593,17 @@ void ResultView::rebuild() {
     const bool wantUnique = selected == 0 || selected == 3;
     if (wantUnique && !m_classification->grouping.unique_files.empty()) {
         const size_t total = m_classification->grouping.unique_files.size();
-        add_header("Unique files (" + format_count(total) + ")", theme::kText);
+        add_section_header("Unique files (" + format_count(total) + ")", theme::kText);
         ++renderedSections;
         size_t shown = 0;
         for (const auto& file : m_classification->grouping.unique_files) {
             if (shown >= kMaxUniqueRows) {
-                add_header("... and " + format_count(total - shown) +
-                               " more unique file(s); save the report to list them all",
-                           theme::kMuted);
+                auto* more = new FilterLabel(
+                    m_rowsHost,
+                    "... and " + format_count(total - shown) +
+                        " more unique file(s); save the report to list them all",
+                    theme::kMuted);
+                m_rows->Add(more, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6);
                 break;
             }
             if (!matches(wxFromPath(file.path))) continue;
@@ -570,9 +647,10 @@ void ResultView::rebuild() {
     // --- Unreadable entries ------------------------------------------------
     const bool wantUnreadable = selected == 0 || selected == 4;
     if (wantUnreadable && !m_classification->grouping.unreadable_files.empty()) {
-        add_header("Unreadable entries (" +
-                       format_count(m_classification->grouping.unreadable_files.size()) + ")",
-                   theme::kUnreadableRed);
+        add_section_header("Unreadable entries (" +
+                               format_count(m_classification->grouping.unreadable_files.size()) +
+                               ")",
+                           theme::kUnreadableRed);
         ++renderedSections;
         for (const auto& file : m_classification->grouping.unreadable_files) {
             if (!matches(wxFromPath(file.path))) continue;
@@ -602,6 +680,7 @@ void ResultView::rebuild() {
             {"skipped_links", "Symbolic links (never followed)", false},
             {"excluded_entries", "Excluded entries", false},
             {"empty_directories", "Empty directories", false},
+            {"perceptual_similar_images", "Visually similar images (perceptual hash)", false},
             {"unreadable_entries", "Reported unreadable entries", false},
         };
         for (const auto& spec : specs) {
@@ -611,8 +690,30 @@ void ResultView::rebuild() {
             const ReportCategory* category = find_category(*m_report, spec.id);
             if (!category || category->groups.empty()) continue;
 
-            add_header(fromUtf8(spec.title) + " (" + format_count(category->groups.size()) + ")",
-                       spec.trees ? theme::kDuplicateOrange : theme::kText);
+            wxString helpTitle;
+            wxString helpText;
+            if (std::string(spec.id) == "content_sets") {
+                helpTitle = "Content-set relationships";
+                helpText =
+                    "Content-set relationships compare whole selected roots by the contents they "
+                    "hold, ignoring where files sit inside each root. They show whether two roots "
+                    "share the same set of file contents (possibly in a different folder layout), "
+                    "whether one is a strict subset of the other, or whether they only partly "
+                    "overlap. A content-set match is different from an exact duplicate folder tree "
+                    "and does not prove that the folders are identical.";
+                if (!category->description.empty()) helpText += "\n\n" + fromUtf8(category->description);
+            } else if (std::string(spec.id) == "perceptual_similar_images") {
+                helpTitle = "Visually similar images";
+                helpText = category->description.empty()
+                               ? wxString("Images with similar perceptual hashes. They are not "
+                                          "proven byte-identical and are never de-duplicated "
+                                          "automatically.")
+                               : fromUtf8(category->description);
+            }
+            add_section_header(fromUtf8(spec.title) + " (" + format_count(category->groups.size()) +
+                                   ")",
+                               spec.trees ? theme::kDuplicateOrange : theme::kText, helpTitle,
+                               helpText);
             ++renderedSections;
 
             size_t rendered = 0;
@@ -632,10 +733,15 @@ void ResultView::rebuild() {
                 titleLabel->set_needle(needle);
                 m_rows->Add(titleLabel, 0, wxLEFT | wxRIGHT | wxTOP, 12);
 
-                for (const auto& item : group.items) {
+                const bool perceptual =
+                    std::string(spec.id) == "perceptual_similar_images";
+                for (size_t itemIndex = 0; itemIndex < group.items.size(); ++itemIndex) {
+                    const auto& item = group.items[itemIndex];
                     if (!matches(fromUtf8(item.path))) continue;
-                    const wxColour colour = spec.trees ? theme::kDuplicateOrange
-                                                       : theme::kMuted;
+                    wxColour colour = spec.trees ? theme::kDuplicateOrange : theme::kMuted;
+                    if (perceptual) {
+                        colour = itemIndex == 0 ? theme::kKeepGreen : theme::kDuplicateOrange;
+                    }
                     auto* label = new FilterLabel(
                         m_rowsHost, fromUtf8(item.path) +
                                         (item.note.empty() ? wxString()
@@ -654,9 +760,11 @@ void ResultView::rebuild() {
     if (renderedSections == 0) {
         const wxString text = needle.empty() ? wxString("No results in this category.")
                                              : "No entries match \"" + m_search->GetValue() + "\".";
-        add_header(text, theme::kMuted);
+        auto* empty = new FilterLabel(m_rowsHost, text, theme::kMuted);
+        m_rows->Add(empty, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 6);
     }
 
+    refresh_section_arrows();
     m_rowsHost->Layout();
     m_rowsHost->FitInside();
     m_rowsHost->Thaw();

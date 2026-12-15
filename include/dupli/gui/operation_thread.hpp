@@ -32,6 +32,9 @@ struct OperationRequest {
     bool include_hidden = true;
     bool cross_filesystem_boundaries = false;
     bool include_tree_fingerprints = true;
+    bool perceptual_hash_enabled = false;
+    int perceptual_hash_size = 16;
+    bool perceptual_keep_smaller = false;
     size_t hash_buffer_size = 65536;
     dupli::ActionMode mode = dupli::ActionMode::PreviewOnly;
     std::filesystem::path destination;
@@ -64,8 +67,24 @@ struct OperationResult {
     std::shared_ptr<dupli::RecoveryReport> recovery;
 };
 
+// Progress snapshot for a scan. The worker first estimates how many files and
+// folders are under the chosen roots, then reports completed entries and
+// hashed files so the page can show a real percentage instead of an endless
+// pulsing bar. All fields are plain data so they can cross the event queue.
+struct ScanProgressUpdate {
+    enum class Stage { Estimating, Scanning, Hashing, Finishing };
+    Stage stage = Stage::Estimating;
+    size_t files_estimated = 0;
+    size_t folders_estimated = 0;
+    size_t entries_done = 0;
+    size_t entries_total = 0;
+    size_t files_done = 0;
+    int percent = 0;
+    std::string path;
+};
+
 wxDECLARE_EVENT(EVT_DUPLI_OPERATION_DONE, wxThreadEvent);
-/// Carries the full path currently being scanned in its string payload.
+/// Carries a std::shared_ptr<ScanProgressUpdate> payload.
 wxDECLARE_EVENT(EVT_DUPLI_OPERATION_PROGRESS, wxThreadEvent);
 
 // Runs one operation on a worker thread and posts EVT_DUPLI_OPERATION_DONE to the

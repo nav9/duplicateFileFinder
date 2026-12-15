@@ -142,6 +142,12 @@ WorkspaceState WorkspaceStore::load(const std::string& id) {
     state.compare_trees = root["compare_trees"].as_bool(true);
     state.mode = read_string(root["mode"]);
     if (state.mode.empty()) state.mode = "quarantine";
+    state.perceptual_hash_enabled = root["perceptual_hash_enabled"].as_bool(false);
+    state.perceptual_hash_size = static_cast<int>(root["perceptual_hash_size"].as_int(16));
+    if (state.perceptual_hash_size < 4 || state.perceptual_hash_size > 128) {
+        state.perceptual_hash_size = 16;
+    }
+    state.perceptual_keep_smaller = root["perceptual_keep_smaller"].as_bool(false);
     state.scan_interrupted = root["scan_interrupted"].as_bool(false);
 
     state.useless_roots = read_string_array(root["useless_roots"]);
@@ -201,6 +207,9 @@ bool WorkspaceStore::save(WorkspaceState& state, std::string* error) {
     root.set("cross_boundaries", state.cross_boundaries);
     root.set("compare_trees", state.compare_trees);
     root.set("mode", state.mode);
+    root.set("perceptual_hash_enabled", state.perceptual_hash_enabled);
+    root.set("perceptual_hash_size", state.perceptual_hash_size);
+    root.set("perceptual_keep_smaller", state.perceptual_keep_smaller);
     root.set("scan_interrupted", state.scan_interrupted);
     root.set("useless_roots", string_array(state.useless_roots));
     root.set("useless_presets", int_array(state.useless_presets));
@@ -278,6 +287,9 @@ WorkspaceState WorkspaceStore::create(const std::string& name) {
     state.cross_boundaries = settings.follow_filesystem_boundaries;
     state.compare_trees = settings.compare_whole_trees;
     state.mode = settings.default_mode;
+    state.perceptual_hash_enabled = settings.perceptual_hash_enabled;
+    state.perceptual_hash_size = settings.perceptual_hash_size;
+    state.perceptual_keep_smaller = settings.perceptual_keep_smaller;
     state.useless_include_hidden = settings.show_hidden_entries;
     state.useless_cross_boundaries = settings.follow_filesystem_boundaries;
     state.useless_custom_patterns = settings.useless_custom_patterns;

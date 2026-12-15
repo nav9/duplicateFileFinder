@@ -100,6 +100,16 @@ bool Settings::load() {
     if (mode == "quarantine" || mode == "unique" || mode == "merge") {
         default_mode = mode;
     }
+    perceptual_hash_enabled = (*parsed)["duplicates"]["perceptual_hash_enabled"].as_bool(
+        perceptual_hash_enabled);
+    const double hashSize = (*parsed)["duplicates"]["perceptual_hash_size"].as_double(
+        static_cast<double>(perceptual_hash_size));
+    if (hashSize >= 4.0 && hashSize <= 128.0) {
+        perceptual_hash_size = static_cast<int>(hashSize);
+    }
+    perceptual_keep_smaller = (*parsed)["duplicates"]["perceptual_keep_smaller"].as_bool(
+        perceptual_keep_smaller);
+    external_application = read_string((*parsed)["general"]["external_application"]);
 
     sentences_trim_whitespace =
         (*parsed)["sentences"]["trim_whitespace"].as_bool(sentences_trim_whitespace);
@@ -151,6 +161,9 @@ bool Settings::save() {
 
     json::Value duplicates;
     duplicates.set("default_mode", default_mode);
+    duplicates.set("perceptual_hash_enabled", perceptual_hash_enabled);
+    duplicates.set("perceptual_hash_size", perceptual_hash_size);
+    duplicates.set("perceptual_keep_smaller", perceptual_keep_smaller);
 
     json::Value general;
     general.set("dark_theme", dark_theme);
@@ -158,6 +171,7 @@ bool Settings::save() {
     general.set("last_browse_folder", last_browse_folder);
     general.set("workspace_folder", workspace_folder);
     general.set("last_workspace", last_workspace);
+    general.set("external_application", external_application);
 
     json::Value sentences;
     sentences.set("trim_whitespace", sentences_trim_whitespace);
@@ -222,6 +236,10 @@ void Settings::resetToDefaults() {
     compare_whole_trees = true;
     hash_buffer_size = 65536;
     default_mode = "quarantine";
+    perceptual_hash_enabled = false;
+    perceptual_hash_size = 16;
+    perceptual_keep_smaller = false;
+    external_application.clear();
     sentences_trim_whitespace = true;
     sentences_collapse_whitespace = false;
     sentences_case_insensitive = false;

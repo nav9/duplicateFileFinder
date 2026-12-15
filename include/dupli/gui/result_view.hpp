@@ -63,9 +63,19 @@ private:
         ScannedEntry entry;
         wxCheckBox* check = nullptr;
     };
+    struct SectionHeader {
+        wxWindow* row = nullptr;
+        wxButton* up = nullptr;
+        wxButton* down = nullptr;
+    };
 
     void create_controls();
     void rebuild();
+    void add_section_header(const wxString& text, const wxColour& colour,
+                            const wxString& helpTitle = wxEmptyString,
+                            const wxString& helpText = wxEmptyString);
+    void scroll_to_section(int index);
+    void refresh_section_arrows();
     void update_headline();
     void on_filter_changed(wxCommandEvent& event);
     void on_filter_text(wxCommandEvent& event);
@@ -80,6 +90,7 @@ private:
     wxButton* m_clearFilter = nullptr;
     wxScrolledWindow* m_rowsHost = nullptr;
     wxBoxSizer* m_rows = nullptr;
+    std::vector<SectionHeader> m_sectionHeaders;
 
     std::shared_ptr<const ScanResult> m_scan;
     std::shared_ptr<const ClassificationResult> m_classification;

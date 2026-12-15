@@ -52,6 +52,17 @@ public:
     // Duplicate handling defaults
     std::string default_mode = "quarantine"; // quarantine | unique | merge
 
+    // Perceptual image comparison. It is a separate hint and never replaces the
+    // exact BLAKE3 duplicate check.
+    bool perceptual_hash_enabled = false;
+    int perceptual_hash_size = 16;
+    // When visually similar images differ in size, suggest keeping the smaller
+    // image instead of the larger one.
+    bool perceptual_keep_smaller = false;
+
+    /// Executable the user chose for opening files that need an external app.
+    std::string external_application;
+
     // Unique Sentences defaults.
     bool sentences_trim_whitespace = true;
     bool sentences_collapse_whitespace = false;

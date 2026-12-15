@@ -11,6 +11,7 @@ add_library(dupli_core STATIC
     service.cpp
     text_dedup.cpp
     useless_files.cpp
+    perceptual_hash.cpp
 )
 
 target_include_directories(dupli_core PUBLIC

@@ -26,6 +26,10 @@ target_include_directories(dupli_gui PRIVATE
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
 )
 
+# Lets the perceptual-hash preview find the sample image in the source gallery
+# even when the program is started from another working directory.
+target_compile_definitions(dupli_gui PRIVATE DUPLI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+
 target_link_libraries(dupli_gui PRIVATE
     dupli_core
     dupli_platform

@@ -134,8 +134,10 @@ inline void apply_dark_labels(wxWindow* root) {
     const wxWindowList children = root->GetChildren();
     for (wxWindow* child : children) {
         if (dynamic_cast<wxCheckBox*>(child) || dynamic_cast<wxRadioButton*>(child)) {
+            // The native caption often starts with a theme colour, not
+            // wxNullColour, so set both colours explicitly on the dark page.
             child->SetBackgroundColour(kCheckBg);
-            if (child->GetForegroundColour() == wxNullColour) child->SetForegroundColour(kText);
+            child->SetForegroundColour(kText);
         } else if (child->GetForegroundColour() == wxNullColour) {
             if (dynamic_cast<wxStaticText*>(child) || dynamic_cast<wxStaticBox*>(child)) {
                 child->SetForegroundColour(kText);

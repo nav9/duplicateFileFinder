@@ -36,6 +36,9 @@ struct WorkspaceState {
     bool cross_boundaries = false;
     bool compare_trees = true;
     std::string mode = "quarantine";
+    bool perceptual_hash_enabled = false;
+    int perceptual_hash_size = 16;
+    bool perceptual_keep_smaller = false;
     /// True when a scan was stopped by the user or the program closed mid-run.
     bool scan_interrupted = false;
 
