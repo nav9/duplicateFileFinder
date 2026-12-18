@@ -17,6 +17,7 @@
 #include <wx/timer.h>
 
 #include <algorithm>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -27,6 +28,30 @@ namespace gui {
 namespace {
 
 constexpr size_t kMaxPreviewRows = 20000;
+
+void refresh_list_selection(wxListCtrl* list, const std::function<wxColour(long)>& baseColour) {
+    if (!list) return;
+    const long selected = list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+    for (long row = 0; row < list->GetItemCount(); ++row) {
+        const bool active = row == selected;
+        list->SetItemBackgroundColour(row, active ? theme::kAccent : theme::kFieldBg);
+        list->SetItemTextColour(row, active ? *wxWHITE : baseColour(row));
+    }
+    list->Refresh();
+}
+
+void install_list_selection_highlight(wxListCtrl* list,
+                                      const std::function<wxColour(long)>& baseColour) {
+    if (!list) return;
+    list->Bind(wxEVT_LIST_ITEM_SELECTED, [list, baseColour](wxListEvent& event) {
+        event.Skip();
+        list->CallAfter([list, baseColour] { refresh_list_selection(list, baseColour); });
+    });
+    list->Bind(wxEVT_LIST_ITEM_DESELECTED, [list, baseColour](wxListEvent& event) {
+        event.Skip();
+        list->CallAfter([list, baseColour] { refresh_list_selection(list, baseColour); });
+    });
+}
 
 wxString encoding_label(TextEncoding encoding) {
     switch (encoding) {
@@ -83,11 +108,9 @@ public:
                                     wxDefaultSize, wxTE_MULTILINE | wxTE_READONLY);
         theme::apply_field(text);
         outer->Add(text, 1, wxEXPAND | wxALL, 10);
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 10);
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
+        SetEscapeId(wxID_CANCEL);
         theme::apply_dark_labels(this);
         SetMinSize(wxSize(520, 380));
         CentreOnParent();
@@ -176,13 +199,10 @@ public:
         encodingRow->AddStretchSpacer(1);
         outer->Add(encodingRow, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 10);
-
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
         theme::apply_dark_labels(this);
+        SetEscapeId(wxID_CANCEL);
         SetMinSize(wxSize(680, 440));
         CentreOnParent();
         refresh();
@@ -192,6 +212,8 @@ public:
         m_preview->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { preview_selected(); });
         remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { remove_selected(); });
         clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { clear_all(); });
+        install_list_selection_highlight(
+            m_list, [](long) { return theme::kText; });
         m_list->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) {
             m_preview->Enable(m_list->GetNextItem(-1, wxLIST_NEXT_ALL,
                                                   wxLIST_STATE_SELECTED) >= 0);
@@ -369,12 +391,9 @@ public:
         markerBox->Add(endRow, 0, wxEXPAND | wxALL, 6);
         outer->Add(markerBox, 0, wxEXPAND | wxALL, 12);
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 12);
         SetSizerAndFit(outer);
         theme::apply_dark_labels(this);
+        SetEscapeId(wxID_CANCEL);
         SetMinSize(wxSize(560, -1));
         CentreOnParent();
 
@@ -428,17 +447,30 @@ public:
         m_trim->SetValue(trim);
         m_collapse->SetValue(collapse);
         m_case->SetValue(caseInsensitive);
-        box->Add(m_trim, 0, wxALL, 6);
-        box->Add(m_collapse, 0, wxALL, 6);
-        box->Add(m_case, 0, wxALL, 6);
+        auto add_check = [this, boxParent](wxCheckBox* check, const wxString& help) {
+            auto* row = new wxBoxSizer(wxHORIZONTAL);
+            row->Add(check, 0, wxALIGN_CENTER_VERTICAL);
+            row->Add(theme::help_button(boxParent, check->GetLabel(), help, wxSize(20, 20)), 0,
+                     wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+            row->AddStretchSpacer(1);
+            return row;
+        };
+        box->Add(add_check(m_trim, "Spaces at the start and end of a sentence are ignored when "
+                                   "comparing. This stops accidental extra spaces from making a "
+                                   "sentence look different."),
+                 0, wxEXPAND | wxALL, 6);
+        box->Add(add_check(m_collapse, "Two or more spaces inside a sentence count as one. This "
+                                       "ignores spacing differences in copied text."),
+                 0, wxEXPAND | wxALL, 6);
+        box->Add(add_check(m_case, "UPPER CASE and lower case letters are treated as the same "
+                                   "letter. This only applies to basic English letters."),
+                 0, wxEXPAND | wxALL, 6);
         outer->Add(box, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 12);
+        // No bottom Close button: the title bar already provides one.
         SetSizerAndFit(outer);
         theme::apply_dark_labels(this);
+        SetEscapeId(wxID_CANCEL);
         SetMinSize(wxSize(520, -1));
         CentreOnParent();
 
@@ -504,13 +536,15 @@ public:
                                                                 : theme::kUniqueBlue);
         }
         outer->Add(occurrences, 1, wxEXPAND | wxALL, 10);
+        install_list_selection_highlight(occurrences, [occurrences](long row) {
+            return occurrences->GetItemText(row, 0) == "Duplicate" ? theme::kDuplicateOrange
+                                                                    : theme::kUniqueBlue;
+        });
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 10);
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
         theme::apply_dark_labels(this);
+        SetEscapeId(wxID_CANCEL);
         SetMinSize(wxSize(640, 420));
         CentreOnParent();
     }
@@ -544,10 +578,10 @@ public:
         footer->Add(theme::hint(this, format_count(uniqueCount) + " unique sentence(s). You can "
                                                    "edit the text before saving."),
                     1, wxALIGN_CENTER_VERTICAL);
-        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
         outer->Add(footer, 0, wxEXPAND | wxALL, 10);
 
         SetSizer(outer);
+        SetEscapeId(wxID_CANCEL);
         theme::apply_dark_labels(this);
         SetMinSize(wxSize(700, 520));
         CentreOnParent();
@@ -657,6 +691,10 @@ void UniqueSentencesTab::create_controls() {
     m_viewResult->Bind(wxEVT_BUTTON, &UniqueSentencesTab::on_view_result, this);
     m_cancel->Bind(wxEVT_BUTTON, &UniqueSentencesTab::on_cancel, this);
     Bind(EVT_DUPLI_ASYNC_DONE, &UniqueSentencesTab::on_task_done, this);
+    install_list_selection_highlight(m_results, [this](long row) {
+        return m_results->GetItemText(row, 1) == "Duplicate" ? theme::kDuplicateOrange
+                                                              : theme::kUniqueBlue;
+    });
     m_results->Bind(wxEVT_LIST_ITEM_SELECTED, &UniqueSentencesTab::on_row_selected, this);
     m_results->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
         event.Skip();

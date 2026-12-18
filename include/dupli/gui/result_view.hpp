@@ -20,6 +20,7 @@ namespace dupli {
 namespace gui {
 
 class FilterLabel;
+class ThumbnailPopup;
 
 /// Categorized, filterable view of one scan.
 ///
@@ -32,6 +33,7 @@ public:
     using DedupeHandler = std::function<void(std::vector<DuplicateGroup>)>;
 
     explicit ResultView(wxWindow* parent);
+    ~ResultView() override;
 
     void show_scan(std::shared_ptr<const ScanResult> scan,
                    std::shared_ptr<const ClassificationResult> classification,
@@ -40,6 +42,7 @@ public:
 
     bool has_data() const { return m_scan != nullptr; }
     size_t duplicate_group_count() const;
+    size_t perceptual_group_count() const { return m_perceptualRows.size(); }
 
     /// Duplicate groups with only the duplicate files that are still ticked.
     /// The suggested keeper (first file) is always included.
@@ -63,6 +66,10 @@ private:
         ScannedEntry entry;
         wxCheckBox* check = nullptr;
     };
+    struct PerceptualRowData {
+        DuplicateRowData row;
+        ReportGroup reportGroup;
+    };
     struct SectionHeader {
         wxWindow* row = nullptr;
         wxButton* up = nullptr;
@@ -80,7 +87,11 @@ private:
     void on_filter_changed(wxCommandEvent& event);
     void on_filter_text(wxCommandEvent& event);
     void toggle_group(DuplicateRowData& row, bool checked);
+    void ignore_paths(const std::vector<std::filesystem::path>& paths);
     void open_group_details(const DuplicateGroup& group, size_t initialCopy);
+    void open_perceptual_details(const ReportGroup& reportGroup, const DuplicateGroup& group,
+                                 size_t initialCopy);
+    void attach_image_hover(FilterLabel* label, const std::filesystem::path& path);
     void open_details(const std::vector<std::filesystem::path>& paths, const wxString& title,
                       size_t initialCopy, bool duplicates);
 
@@ -96,7 +107,9 @@ private:
     std::shared_ptr<const ClassificationResult> m_classification;
     std::shared_ptr<const Report> m_report;
     std::vector<DuplicateRowData> m_duplicateRows;
+    std::vector<PerceptualRowData> m_perceptualRows;
     std::vector<UniqueRowData> m_uniqueRows;
+    ThumbnailPopup* m_hoverPreview = nullptr;
 
     /// Paths the user explicitly unticked. Kept across filter rebuilds.
     std::set<std::string> m_unchecked;

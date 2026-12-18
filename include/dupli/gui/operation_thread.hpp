@@ -32,9 +32,11 @@ struct OperationRequest {
     bool include_hidden = true;
     bool cross_filesystem_boundaries = false;
     bool include_tree_fingerprints = true;
+    bool multithreading_enabled = true;
     bool perceptual_hash_enabled = false;
-    int perceptual_hash_size = 16;
+    int perceptual_hash_size = 16; // 0 means "Actual image size"
     bool perceptual_keep_smaller = false;
+    bool convert_webp_to_png = false;
     size_t hash_buffer_size = 65536;
     dupli::ActionMode mode = dupli::ActionMode::PreviewOnly;
     std::filesystem::path destination;
@@ -65,6 +67,9 @@ struct OperationResult {
     std::shared_ptr<dupli::ExecutionReport> execution;
     std::shared_ptr<dupli::UndoReport> undo;
     std::shared_ptr<dupli::RecoveryReport> recovery;
+    /// WebP-to-PNG conversion activity for the workspace log and the popup.
+    std::vector<std::string> webp_log;
+    std::vector<std::string> webp_backup_dirs;
 };
 
 // Progress snapshot for a scan. The worker first estimates how many files and

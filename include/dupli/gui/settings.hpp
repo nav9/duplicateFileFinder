@@ -47,6 +47,7 @@ public:
     bool show_hidden_entries = true;
     bool follow_filesystem_boundaries = false;
     bool compare_whole_trees = true;
+    bool multithreading_enabled = true;
     size_t hash_buffer_size = 65536;
 
     // Duplicate handling defaults
@@ -75,8 +76,8 @@ public:
     // Useless Files defaults.
     std::string useless_custom_patterns;
 
-    // Logging
-    bool logging_enabled = false;
+    // Logging (enabled by default so the application writes diagnostics to disk)
+    bool logging_enabled = true;
     std::string log_level = "Info";
     size_t log_max_file_size = 10485760; // 10 MB
     int log_max_files = 5;

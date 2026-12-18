@@ -1,6 +1,8 @@
 #include "dupli/gui/scan_tab.hpp"
 
 #include "dupli/gui/file_dialog_helper.hpp"
+#include "dupli/gui/image_io.hpp"
+#include "dupli/gui/logger.hpp"
 #include "dupli/gui/platform_paths.hpp"
 #include "dupli/gui/settings.hpp"
 #include "dupli/gui/theme.hpp"
@@ -14,6 +16,7 @@
 #include <wx/dcmemory.h>
 #include <wx/image.h>
 #include <wx/listbox.h>
+#include <wx/listctrl.h>
 #include <wx/log.h>
 #include <wx/spinctrl.h>
 #include <wx/msgdlg.h>
@@ -94,8 +97,25 @@ wxBitmap transport_bitmap(bool pause) {
     return bitmap;
 }
 
+void style_list_selection(wxListCtrl* list, long selected) {
+    if (!list) return;
+    for (long row = 0; row < list->GetItemCount(); ++row) {
+        const bool active = row == selected;
+        list->SetItemBackgroundColour(static_cast<long>(row),
+                                      active ? theme::kAccent : theme::kFieldBg);
+        list->SetItemTextColour(row, active ? *wxWHITE : theme::kText);
+    }
+    list->Refresh();
+}
+
+long selected_list_row(wxListCtrl* list) {
+    if (!list) return -1;
+    return list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+}
+
 /// Folders, exclusions and the destination. Every change is applied and saved
-/// immediately; the dialog only has a Close button.
+/// immediately. Double-click a folder path to edit it; Enter accepts only a
+/// valid folder and otherwise reports an error and keeps the earlier path.
 class FoldersDialog : public wxDialog {
 public:
     FoldersDialog(wxWindow* parent, WorkspaceState& state, std::function<void()> onChanged)
@@ -104,15 +124,19 @@ public:
           m_state(state),
           m_onChanged(std::move(onChanged)) {
         theme::apply_page(this);
+        SetEscapeId(wxID_CANCEL);
         auto* outer = new wxBoxSizer(wxVERTICAL);
         outer->Add(theme::page_title(this, "Folders and destination"), 0, wxALL, 12);
-        outer->Add(theme::page_subtitle(this, "Every change here is saved as soon as you make it.",
+        outer->Add(theme::page_subtitle(this, "Every change here is saved as soon as you make it. "
+                                               "Double-click a folder path to edit it.",
                                         700),
                    0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
 
         auto* rootsBox = new wxStaticBoxSizer(theme::group_box(this, "Folders to search"), wxVERTICAL);
-        m_rootList = new wxListBox(rootsBox->GetStaticBox(), wxID_ANY, wxDefaultPosition,
-                                   wxSize(-1, 150));
+        m_rootList = new wxListCtrl(rootsBox->GetStaticBox(), wxID_ANY, wxDefaultPosition,
+                                    wxSize(-1, 150),
+                                    wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_NO_HEADER);
+        m_rootList->InsertColumn(0, "Folder", wxLIST_FORMAT_LEFT, 640);
         theme::apply_field(m_rootList);
         rootsBox->Add(m_rootList, 1, wxEXPAND | wxALL, 6);
         auto* rootButtons = new wxBoxSizer(wxHORIZONTAL);
@@ -127,8 +151,10 @@ public:
 
         auto* excludesBox = new wxStaticBoxSizer(
             theme::group_box(this, "Excluded paths (never searched)"), wxVERTICAL);
-        m_excludeList = new wxListBox(excludesBox->GetStaticBox(), wxID_ANY, wxDefaultPosition,
-                                      wxSize(-1, 80));
+        m_excludeList = new wxListCtrl(excludesBox->GetStaticBox(), wxID_ANY, wxDefaultPosition,
+                                       wxSize(-1, 80),
+                                       wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_NO_HEADER);
+        m_excludeList->InsertColumn(0, "Excluded path", wxLIST_FORMAT_LEFT, 640);
         theme::apply_field(m_excludeList);
         excludesBox->Add(m_excludeList, 1, wxEXPAND | wxALL, 6);
         auto* excludeButtons = new wxBoxSizer(wxHORIZONTAL);
@@ -157,15 +183,10 @@ public:
                             0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
         outer->Add(destinationBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        auto* close = new wxButton(this, wxID_CANCEL, "Close");
-        buttons->Add(close, 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 12);
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
         theme::apply_dark_labels(this);
         SetMinSize(wxSize(600, 520));
-        close->SetDefault();
 
         add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { add_root(); });
         remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { remove_root(); });
@@ -183,6 +204,18 @@ public:
             m_destination->SetValue(fromUtf8(chosen));
             changed();
         });
+        for (wxListCtrl* list : {m_rootList, m_excludeList}) {
+            list->Bind(wxEVT_LIST_ITEM_SELECTED, [list](wxListEvent& event) {
+                style_list_selection(list, event.GetIndex());
+            });
+            list->Bind(wxEVT_LIST_ITEM_DESELECTED, [list](wxListEvent&) {
+                style_list_selection(list, selected_list_row(list));
+            });
+        }
+        m_rootList->Bind(wxEVT_LIST_ITEM_ACTIVATED,
+                         [this](wxListEvent& event) { edit_path(true, event.GetIndex()); });
+        m_excludeList->Bind(wxEVT_LIST_ITEM_ACTIVATED,
+                            [this](wxListEvent& event) { edit_path(false, event.GetIndex()); });
         refresh();
         CentreOnParent();
     }
@@ -193,11 +226,18 @@ private:
         refresh();
     }
 
+    static void fill_list(wxListCtrl* list, const std::vector<std::string>& values) {
+        list->DeleteAllItems();
+        for (size_t index = 0; index < values.size(); ++index) {
+            const long row = list->InsertItem(static_cast<long>(index), fromUtf8(values[index]));
+            list->SetItemBackgroundColour(row, theme::kFieldBg);
+            list->SetItemTextColour(row, theme::kText);
+        }
+    }
+
     void refresh() {
-        m_rootList->Clear();
-        for (const auto& path : m_state.roots) m_rootList->Append(fromUtf8(path));
-        m_excludeList->Clear();
-        for (const auto& path : m_state.excludes) m_excludeList->Append(fromUtf8(path));
+        fill_list(m_rootList, m_state.roots);
+        fill_list(m_excludeList, m_state.excludes);
     }
 
     void add_root() {
@@ -212,10 +252,8 @@ private:
     }
 
     void remove_root() {
-        const int selection = m_rootList->GetSelection();
-        if (selection == wxNOT_FOUND || static_cast<size_t>(selection) >= m_state.roots.size()) {
-            return;
-        }
+        const long selection = selected_list_row(m_rootList);
+        if (selection < 0 || static_cast<size_t>(selection) >= m_state.roots.size()) return;
         m_state.roots.erase(m_state.roots.begin() + selection);
         changed();
     }
@@ -233,19 +271,43 @@ private:
     }
 
     void remove_exclude() {
-        const int selection = m_excludeList->GetSelection();
-        if (selection == wxNOT_FOUND ||
-            static_cast<size_t>(selection) >= m_state.excludes.size()) {
+        const long selection = selected_list_row(m_excludeList);
+        if (selection < 0 || static_cast<size_t>(selection) >= m_state.excludes.size()) return;
+        m_state.excludes.erase(m_state.excludes.begin() + selection);
+        changed();
+    }
+
+    void edit_path(bool roots, long row) {
+        std::vector<std::string>& values = roots ? m_state.roots : m_state.excludes;
+        if (row < 0 || static_cast<size_t>(row) >= values.size()) return;
+        const std::string original = values[static_cast<size_t>(row)];
+        wxTextEntryDialog prompt(this, "Edit the folder path (Enter confirms):",
+                                 roots ? "Edit folder" : "Edit excluded folder",
+                                 fromUtf8(original));
+        prompt.SetSize(wxSize(620, -1));
+        if (prompt.ShowModal() != wxID_OK) return;
+        const std::string edited = toUtf8(prompt.GetValue().Strip(wxString::both));
+        std::error_code error;
+        if (edited.empty() || !std::filesystem::is_directory(path_from_utf8(edited), error)) {
+            wxMessageBox("That folder path is not valid. The earlier path was kept:\n" +
+                             fromUtf8(original),
+                         "Invalid folder", wxOK | wxICON_ERROR, this);
             return;
         }
-        m_state.excludes.erase(m_state.excludes.begin() + selection);
+        if (edited != original &&
+            std::find(values.begin(), values.end(), edited) != values.end()) {
+            wxMessageBox("That folder is already in the list. The earlier path was kept.",
+                         "Duplicate folder", wxOK | wxICON_WARNING, this);
+            return;
+        }
+        values[static_cast<size_t>(row)] = edited;
         changed();
     }
 
     WorkspaceState& m_state;
     std::function<void()> m_onChanged;
-    wxListBox* m_rootList = nullptr;
-    wxListBox* m_excludeList = nullptr;
+    wxListCtrl* m_rootList = nullptr;
+    wxListCtrl* m_excludeList = nullptr;
     wxTextCtrl* m_destination = nullptr;
 };
 
@@ -266,22 +328,13 @@ std::filesystem::path find_gallery_sample() {
 }
 
 wxImage pixelated_preview(const wxImage& source, int grid, int display_size) {
-    if (!source.IsOk() || grid <= 0) return wxImage();
-    wxImage small = source.Scale(std::max(1, grid), std::max(1, grid), wxIMAGE_QUALITY_NORMAL);
-    return small.Scale(display_size, display_size, wxIMAGE_QUALITY_NEAREST);
+    // Use the OpenCV helper so pixelated previews follow the same scaling path
+    // as decoded WebP and other images.
+    return pixelate_image(source, grid, display_size);
 }
 
 wxImage fit_preview(const wxImage& source, int max_size) {
-    if (!source.IsOk()) return wxImage();
-    const int width = source.GetWidth();
-    const int height = source.GetHeight();
-    if (width <= 0 || height <= 0) return wxImage();
-    const double scale = std::min(static_cast<double>(max_size) / width,
-                                  static_cast<double>(max_size) / height);
-    const int newWidth = std::max(1, static_cast<int>(width * scale + 0.5));
-    const int newHeight = std::max(1, static_cast<int>(height * scale + 0.5));
-    if (newWidth == width && newHeight == height) return source;
-    return source.Scale(newWidth, newHeight, wxIMAGE_QUALITY_HIGH);
+    return scale_image_to_fit(source, max_size, max_size);
 }
 
 /// Preview how the gallery sample looks at each perceptual hash size, and let
@@ -296,18 +349,19 @@ public:
                    wxSize(1000, 840), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
           m_customSize(custom_size) {
         theme::apply_page(this);
+        SetEscapeId(wxID_CANCEL);
+        auto* dialogSizer = new wxBoxSizer(wxVERTICAL);
+
+        // Every part of the dialog lives inside a two-axis scrolled window so
+        // content that is wider or taller than the screen is never clipped and
+        // can be reached with horizontal and vertical scrollbars.
+        m_page = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                      wxVSCROLL | wxHSCROLL);
+        theme::apply_page(m_page);
+        m_page->SetScrollRate(12, 12);
         auto* outer = new wxBoxSizer(wxVERTICAL);
-        outer->Add(theme::page_title(this, "Perceptual hash preview and test"), 0,
+        outer->Add(theme::page_title(m_page, "Perceptual hash preview and test"), 0,
                    wxLEFT | wxRIGHT | wxTOP, 12);
-        auto* intro = theme::page_subtitle(
-            this,
-            "The sample shows how one picture is reduced to 8x8, 16x16, 24x24, 32x32 and "
-            "larger grids (48x48, 64x64, 96x96 and 128x128) cells. Load one or more images "
-            "to see a scrollable row of their perceptual hashes at each size, then compare "
-            "the match results below to choose an effective grid size. A match is only a "
-            "visual-similarity hint, not proof of identical bytes.",
-            950);
-        outer->Add(intro, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM | wxEXPAND, 12);
 
         m_sizes = {8, 16, 24, 32, 48, 64, 96, 128};
         if (m_customSize > 32 && m_customSize <= PerceptualHasher::kMaxSize &&
@@ -316,21 +370,35 @@ public:
         }
         std::sort(m_sizes.begin(), m_sizes.end());
 
+        // The sample explanation and sample hash row form one collapsible block.
+        // It starts visible and collapses automatically when images are loaded;
+        // the toggle lets the user open it again at any time.
+        m_samplePanel = new wxPanel(m_page, wxID_ANY);
+        theme::apply_page(m_samplePanel);
+        auto* sampleSizer = new wxBoxSizer(wxVERTICAL);
+        auto* intro = theme::page_subtitle(
+            m_samplePanel,
+            "The sample shows how one picture is reduced to 8x8, 16x16, 24x24, 32x32 and "
+            "larger grids (48x48, 64x64, 96x96 and 128x128) cells. Load one or more images "
+            "to see a scrollable row of their perceptual hashes at each size, then compare "
+            "the match results below to choose an effective grid size. A match is only a "
+            "visual-similarity hint, not proof of identical bytes.",
+            950);
+        sampleSizer->Add(intro, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM | wxEXPAND, 12);
+
         auto* sampleRow = new wxBoxSizer(wxHORIZONTAL);
         const std::filesystem::path samplePath = find_gallery_sample();
         wxImage sample;
-        if (!samplePath.empty()) {
-            wxLogNull silent;
-            sample.LoadFile(wxFromPath(samplePath));
-        }
+        if (!samplePath.empty()) (void)decode_image(samplePath, sample);
         for (int size : m_sizes) {
-            auto* card = new wxPanel(this, wxID_ANY);
+            auto* card = new wxPanel(m_samplePanel, wxID_ANY);
             card->SetBackgroundColour(theme::kPanelBg);
             auto* cardSizer = new wxBoxSizer(wxVERTICAL);
             auto* title = new wxStaticText(card, wxID_ANY,
                                            wxString::Format("%d x %d", size, size));
             title->SetFont(theme::section_font(card));
             title->SetForegroundColour(theme::kText);
+            const int titleWidth = title->GetTextExtent(title->GetLabel()).x + 12;
             cardSizer->Add(title, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, 6);
             constexpr int kSampleDisplay = 88;
             const wxImage preview = pixelated_preview(sample, size, kSampleDisplay);
@@ -350,46 +418,65 @@ public:
             cardSizer->Add(new wxStaticBitmap(card, wxID_ANY, bitmap), 0,
                            wxALIGN_CENTER_HORIZONTAL | wxALL, 6);
             card->SetSizer(cardSizer);
+            card->SetMinSize(wxSize(std::max(kSampleDisplay + 20, titleWidth), -1));
             sampleRow->Add(card, 0, wxRIGHT | wxBOTTOM, 10);
         }
-        outer->Add(sampleRow, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+        sampleSizer->Add(sampleRow, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
         if (samplePath.empty()) {
-            outer->Add(theme::hint(this, "The gallery sample gallery/sphx_glr_plot_general_005.png "
+            sampleSizer->Add(theme::hint(m_samplePanel,
+                                         "The gallery sample gallery/sphx_glr_plot_general_005.png "
                                          "was not found; loaded images still work."),
-                       0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+                             0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
         }
+        m_samplePanel->SetSizer(sampleSizer);
+        outer->Add(m_samplePanel, 0, wxEXPAND | wxLEFT | wxRIGHT, 0);
 
         auto* loadRow = new wxBoxSizer(wxHORIZONTAL);
-        auto* load = theme::primary_button(this, wxID_ANY, "Load images to compare...");
-        auto* clear = theme::secondary_button(this, wxID_ANY, "Clear loaded images");
-        m_status = theme::hint(this, "No images loaded yet.");
+        auto* load = theme::primary_button(m_page, wxID_ANY, "Load images to compare...");
+        auto* clear = theme::secondary_button(m_page, wxID_ANY, "Clear loaded images");
+        m_sampleToggle = theme::secondary_button(m_page, wxID_ANY, "Hide sample");
+        m_sampleToggle->SetToolTip("Collapse or open the sample explanation and sample hashes");
+        m_status = theme::hint(m_page, "No images loaded yet.");
         loadRow->Add(load, 0, wxRIGHT, 8);
-        loadRow->Add(clear, 0, wxRIGHT, 12);
+        loadRow->Add(clear, 0, wxRIGHT, 8);
+        loadRow->Add(m_sampleToggle, 0, wxRIGHT, 12);
         loadRow->Add(m_status, 1, wxALIGN_CENTER_VERTICAL);
         outer->Add(loadRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
-        outer->Add(theme::hint(this,
-                               "Loaded images - each row shows the perceptual hash preview at "
-                               "every tested grid size:"),
-                   0, wxLEFT | wxRIGHT | wxBOTTOM, 4);
-        m_rowsHost = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition,
+        auto actualRow = theme::checkbox_with_help(
+            m_page, "Test with actual image size (computationally expensive)",
+            "Actual image size comparison",
+            "Uses the full pixel size of the smaller image instead of a square grid. The larger "
+            "image is resized in memory to the smaller image's size before both are hashed. This "
+            "is slower, especially for large or text-heavy images, but can detect similarity "
+            "that coarse grids miss.");
+        m_actualCheck = actualRow.check;
+        m_actualCheck->SetValue(m_customSize == 0);
+        outer->Add(actualRow.panel, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
+
+        m_rowsHost = new wxScrolledWindow(m_page, wxID_ANY, wxDefaultPosition,
                                           wxSize(-1, 230), wxVSCROLL | wxHSCROLL);
         theme::apply_field(m_rowsHost);
         m_rowsHost->SetScrollRate(12, 12);
         m_rowsSizer = new wxBoxSizer(wxVERTICAL);
         m_rowsHost->SetSizer(m_rowsSizer);
-        outer->Add(m_rowsHost, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
+        outer->Add(m_rowsHost, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
 
-        m_results = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                                   wxSize(-1, 190), wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP);
+        m_results = new wxTextCtrl(m_page, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                   wxSize(-1, 210),
+                                   wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxTE_RICH2);
         theme::apply_field(m_results);
         outer->Add(m_results, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
-        outer->Add(theme::hint(this, "Match rule: at most 10% of the hash bits may differ. "
-                                     "Larger grids keep more detail but produce more bits."),
+        outer->Add(theme::hint(m_page, "Match rule: at most 10% of the hash bits may differ. "
+                                         "Larger grids keep more detail but produce more bits."),
                    0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
 
-        SetSizer(outer);
+        m_page->SetSizer(outer);
+        dialogSizer->Add(m_page, 1, wxEXPAND);
+        SetSizer(dialogSizer);
         theme::apply_dark_labels(this);
+        theme::preserve_scroll_position(m_page);
+        theme::preserve_scroll_position(m_rowsHost);
         SetMinSize(wxSize(860, 640));
         CentreOnParent();
 
@@ -401,12 +488,19 @@ public:
                 true);
             if (paths.empty()) return;
             for (const auto& path : paths) load_image(path_from_utf8(path));
+            // Collapse the sample explanation and sample hashes once the user
+            // loads their own images; the toggle above can bring them back.
+            set_sample_visible(false);
             refresh_results();
         });
         clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             m_images.clear();
             refresh_results();
         });
+        m_sampleToggle->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            set_sample_visible(!m_sampleVisible);
+        });
+        m_actualCheck->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { refresh_results(); });
         refresh_results();
     }
 
@@ -420,11 +514,21 @@ private:
         bool ok = false;
     };
 
+    void set_sample_visible(bool visible) {
+        m_sampleVisible = visible;
+        if (m_samplePanel) m_samplePanel->Show(visible);
+        if (m_sampleToggle) m_sampleToggle->SetLabel(visible ? "Hide sample" : "Show sample");
+        if (m_page) {
+            m_page->Layout();
+            m_page->FitInside();
+        }
+        Layout();
+    }
+
     void load_image(const std::filesystem::path& path) {
         LoadedImage loaded;
         loaded.path = path;
-        wxLogNull silent;
-        if (loaded.image.LoadFile(wxFromPath(path)) && loaded.image.IsOk()) {
+        if (decode_image(path, loaded.image) && loaded.image.IsOk()) {
             loaded.width = loaded.image.GetWidth();
             loaded.height = loaded.image.GetHeight();
             const GrayscaleImage gray = PerceptualHasher::from_rgb(
@@ -457,16 +561,18 @@ private:
         titleFont.SetWeight(wxFONTWEIGHT_BOLD);
         title->SetFont(titleFont);
         title->SetForegroundColour(theme::kText);
-        // Give each card fixed room for its title and bitmap so labels such as
-        // "Original" and "128 x 128" are never clipped.
-        title->SetMinSize(wxSize(displaySize, -1));
+        // Size each card from the real title text so labels such as
+        // "Original", "128 x 128" or "Actual 1920x1080" are never clipped.
+        const int titleWidth = title->GetTextExtent(titleText).x + 12;
+        const int cardWidth = std::max(displaySize + 20, titleWidth);
+        title->SetMinSize(wxSize(cardWidth - 8, -1));
         cardSizer->Add(title, 0, wxALIGN_CENTER_HORIZONTAL | wxLEFT | wxRIGHT | wxTOP, 4);
         wxBitmap bitmap = preview.IsOk() ? wxBitmap(preview)
                                          : placeholder_bitmap(displaySize, "No image");
         cardSizer->Add(new wxStaticBitmap(card, wxID_ANY, bitmap), 0,
                        wxALIGN_CENTER_HORIZONTAL | wxALL, 4);
         card->SetSizer(cardSizer);
-        card->SetMinSize(wxSize(displaySize + 16, -1));
+        card->SetMinSize(wxSize(cardWidth, -1));
         if (!tooltip.empty()) {
             card->SetToolTip(tooltip);
             title->SetToolTip(tooltip);
@@ -475,16 +581,29 @@ private:
     }
 
     void build_loaded_rows() {
+        const wxPoint previousScroll = m_rowsHost ? wxPoint(m_rowsHost->GetViewStart()) : wxPoint(0, 0);
         m_rowsSizer->Clear(true);
         if (m_images.empty()) {
-            auto* empty = theme::hint(m_rowsHost,
-                                      "No images loaded yet. Load one or more images to see "
-                                      "their perceptual hashes at each grid size.");
+            auto* empty = theme::hint(
+                m_rowsHost,
+                "Load two or more same or similar images of different sizes and you'll see what "
+                "minimum perceptual hash resolution you'd need to set for the algorithm to be "
+                "able to detect that the original images are similar even if they are of "
+                "different sizes. It'll also show you if perceptual matches will happen with "
+                "images that are almost similar but not the same. This can help you decide "
+                "whether to use perceptual hashing to find image matches or not to use it.");
+            empty->Wrap(860);
             m_rowsSizer->Add(empty, 0, wxALL, 10);
+            m_rowsHost->Layout();
             m_rowsHost->FitInside();
+            const wxSize contentMin = m_rowsSizer->CalcMin();
+            const wxSize client = m_rowsHost->GetClientSize();
+            m_rowsHost->SetVirtualSize(std::max(client.x, contentMin.x),
+                                       std::max(client.y, contentMin.y));
             return;
         }
         constexpr int kHashDisplay = 64;
+        int widestRow = 0;
         for (size_t index = 0; index < m_images.size(); ++index) {
             const LoadedImage& loaded = m_images[index];
             auto* rowPanel = new wxPanel(m_rowsHost, wxID_ANY);
@@ -520,14 +639,36 @@ private:
                     cards->Add(make_hash_card(rowPanel, label, preview, kHashDisplay, tooltip),
                                0, wxRIGHT | wxBOTTOM, 6);
                 }
+                if (m_actualCheck && m_actualCheck->GetValue()) {
+                    const wxImage preview = fit_preview(loaded.image, kHashDisplay);
+                    const wxString label =
+                        wxString::Format("Actual %dx%d", loaded.width, loaded.height);
+                    cards->Add(make_hash_card(
+                                   rowPanel, label, preview, kHashDisplay,
+                                   "Actual image size hash; the larger image is resized in memory "
+                                   "to the smaller image's size before comparison"),
+                               0, wxRIGHT | wxBOTTOM, 6);
+                }
             }
             rowSizer->Add(cards, 0, wxLEFT | wxRIGHT | wxBOTTOM, 4);
             rowPanel->SetSizer(rowSizer);
+            // Give each row its real content width so rows wider than the dialog
+            // are reachable through the rows host's horizontal scrollbar.
+            const wxSize rowMin = rowSizer->CalcMin();
+            const int headerWidth = headerLabel->GetTextExtent(header).x + 12;
+            const int rowWidth = std::max(rowMin.x, headerWidth);
+            rowPanel->SetMinSize(wxSize(rowWidth, rowMin.y));
+            widestRow = std::max(widestRow, rowWidth);
             m_rowsSizer->Add(rowPanel, 0, wxEXPAND | wxALL, 8);
         }
         m_rowsSizer->Layout();
         m_rowsHost->FitInside();
-        m_rowsHost->Scroll(0, 0);
+        const wxSize contentMin = m_rowsSizer->CalcMin();
+        const wxSize client = m_rowsHost->GetClientSize();
+        const int virtualWidth = std::max(client.x, std::max(contentMin.x, widestRow + 16));
+        const int virtualHeight = std::max(client.y, contentMin.y);
+        m_rowsHost->SetVirtualSize(virtualWidth, virtualHeight);
+        m_rowsHost->Scroll(previousScroll.x, previousScroll.y);
     }
 
     void refresh_results() {
@@ -535,21 +676,35 @@ private:
         m_status->SetLabel(m_images.empty()
                                ? wxString("No images loaded yet.")
                                : wxString::Format("%zu image(s) loaded.", m_images.size()));
+        m_results->Clear();
+        const wxTextAttr normal(theme::kText);
+        const wxTextAttr matchStyle(theme::kKeepGreen);
+        const wxTextAttr noMatchStyle(theme::kUnreadableRed);
+        m_results->SetDefaultStyle(normal);
+        auto append = [this](const wxString& text, const wxTextAttr* style = nullptr) {
+            const long start = m_results->GetLastPosition();
+            m_results->AppendText(text);
+            if (style) {
+                m_results->SetStyle(start, m_results->GetLastPosition(), *style);
+            }
+        };
         if (m_images.size() < 2) {
-            m_results->SetValue("Load at least two images to compare their perceptual hashes.");
+            append("Load at least two images to compare their perceptual hashes.");
             Layout();
             return;
         }
-
-        wxString text;
+        const bool testActual = m_actualCheck && m_actualCheck->GetValue();
         for (size_t left = 0; left < m_images.size(); ++left) {
             for (size_t right = left + 1; right < m_images.size(); ++right) {
                 const LoadedImage& firstImage = m_images[left];
                 const LoadedImage& secondImage = m_images[right];
-                text += wxFromPath(firstImage.path.filename()) + "  vs  " +
-                        wxFromPath(secondImage.path.filename()) + "\n";
+                append(wxFromPath(firstImage.path.filename()) + "  vs  " +
+                       wxFromPath(secondImage.path.filename()) + "\n");
                 if (!firstImage.ok || !secondImage.ok) {
-                    text += "  One or both images could not be decoded.\n\n";
+                    // Name which image failed so the message is actionable.
+                    append("  One or both images could not be decoded (" +
+                           wxFromPath(firstImage.path.filename()) + ", " +
+                           wxFromPath(secondImage.path.filename()) + ").\n\n");
                     continue;
                 }
                 GrayscaleImage first;
@@ -564,27 +719,56 @@ private:
                     const PerceptualHash firstHash = PerceptualHasher::compute(first, size);
                     const PerceptualHash secondHash = PerceptualHasher::compute(second, size);
                     if (!firstHash.valid() || !secondHash.valid()) {
-                        text += wxString::Format("  %d x %d: could not compare\n", size, size);
+                        append(wxString::Format("  %d x %d: could not compare\n", size, size));
                         continue;
                     }
                     const uint32_t distance = firstHash.hamming_distance(secondHash);
                     const bool match = PerceptualHasher::is_match(firstHash, secondHash);
-                    text += wxString::Format("  %d x %d: %s  (%d of %zu bits differ, %d%% similar)\n",
-                                             size, size, match ? "MATCH" : "no match",
-                                             static_cast<int>(distance), firstHash.bit_count(),
-                                             static_cast<int>(
-                                                 firstHash.similarity(secondHash) * 100.0 + 0.5));
+                    append(wxString::Format("  %d x %d: ", size, size));
+                    append(match ? "MATCH" : "NO MATCH", match ? &matchStyle : &noMatchStyle);
+                    append(wxString::Format("  (%d of %zu bits differ, %d%% similar)\n",
+                                            static_cast<int>(distance), firstHash.bit_count(),
+                                            static_cast<int>(firstHash.similarity(secondHash) * 100.0 +
+                                                             0.5)));
                 }
-                text += "\n";
+                if (testActual) {
+                    const auto pair = PerceptualHasher::compute_actual_pair(first, second);
+                    if (!pair.first.valid() || !pair.second.valid()) {
+                        append("  Actual image size: could not compare\n");
+                    } else {
+                        const uint32_t distance =
+                            pair.first.hamming_distance(pair.second);
+                        const bool match = PerceptualHasher::is_match(pair.first, pair.second);
+                        append(wxString::Format(
+                            "  Actual image size (%d x %d; larger resized in memory): ",
+                            pair.first.grid_width(), pair.first.grid_height()));
+                        append(match ? "MATCH" : "NO MATCH",
+                               match ? &matchStyle : &noMatchStyle);
+                        append(wxString::Format("  (%d of %zu bits differ, %d%% similar)\n",
+                                                static_cast<int>(distance), pair.first.bit_count(),
+                                                static_cast<int>(
+                                                    pair.first.similarity(pair.second) * 100.0 +
+                                                    0.5)));
+                    }
+                }
+                append("\n");
             }
         }
-        m_results->SetValue(text);
+        if (m_page) {
+            m_page->Layout();
+            m_page->FitInside();
+        }
         Layout();
     }
 
     int m_customSize = 0;
     std::vector<int> m_sizes;
     std::vector<LoadedImage> m_images;
+    wxScrolledWindow* m_page = nullptr;
+    wxPanel* m_samplePanel = nullptr;
+    wxButton* m_sampleToggle = nullptr;
+    wxCheckBox* m_actualCheck = nullptr;
+    bool m_sampleVisible = true;
     wxStaticText* m_status = nullptr;
     wxScrolledWindow* m_rowsHost = nullptr;
     wxBoxSizer* m_rowsSizer = nullptr;
@@ -596,15 +780,30 @@ private:
 class OptionsDialog : public wxDialog {
 public:
     OptionsDialog(wxWindow* parent, WorkspaceState& state, std::function<void()> onChanged)
-        : wxDialog(parent, wxID_ANY, "Search options", wxDefaultPosition, wxSize(620, 0),
+        : wxDialog(parent, wxID_ANY, "Search options", wxDefaultPosition, wxSize(700, 0),
                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
           m_state(state),
           m_onChanged(std::move(onChanged)) {
         theme::apply_page(this);
+        SetEscapeId(wxID_CANCEL);
         auto* outer = new wxBoxSizer(wxVERTICAL);
         outer->Add(theme::page_title(this, "Search options"), 0, wxALL, 12);
-        outer->Add(theme::page_subtitle(this, "Changes are saved immediately.", 560), 0,
-                   wxLEFT | wxRIGHT | wxBOTTOM, 12);
+        outer->Add(theme::page_subtitle(this, "Changes are saved immediately. Press a ? button "
+                                               "at the right of any option for a short explanation.",
+                                        600),
+                   0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+
+        // One row with an option on the left and its help icon at the far right.
+        auto add_option_help = [](wxSizer* target, wxWindow* rowParent, wxWindow* control,
+                                  const wxString& title, const wxString& help) {
+            auto* row = new wxBoxSizer(wxHORIZONTAL);
+            row->Add(control, 0, wxALIGN_CENTER_VERTICAL);
+            row->AddStretchSpacer(1);
+            auto* helpButton = theme::help_button(rowParent, title, help, wxSize(22, 22));
+            helpButton->SetName("Help: " + title);
+            row->Add(helpButton, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+            target->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
+        };
 
         auto* optionsBox = new wxStaticBoxSizer(theme::group_box(this, "What to search"), wxVERTICAL);
         auto* optionsParent = optionsBox->GetStaticBox();
@@ -614,9 +813,18 @@ public:
         m_cross->SetValue(state.cross_boundaries);
         m_trees = new wxCheckBox(optionsParent, wxID_ANY, "Compare whole directory trees as well");
         m_trees->SetValue(state.compare_trees);
-        optionsBox->Add(m_hidden, 0, wxALL, 6);
-        optionsBox->Add(m_cross, 0, wxALL, 6);
-        optionsBox->Add(m_trees, 0, wxALL, 6);
+        add_option_help(optionsBox, optionsParent, m_hidden, "Hidden files and folders",
+                        "Hidden files and folders are normally files whose name starts with a dot "
+                        "(for example .cache). Tick this to include them in the search. Untick it "
+                        "to leave hidden items out and search faster.");
+        add_option_help(optionsBox, optionsParent, m_cross, "Cross filesystem boundaries",
+                        "A filesystem is one disk or partition, such as a USB drive or another "
+                        "disk. When unticked, the search stays on the same disk as each chosen "
+                        "folder. Tick it only when you also want folders on other disks searched.");
+        add_option_help(optionsBox, optionsParent, m_trees, "Compare whole folder trees",
+                        "Tick this to also compare entire folder trees, not just single files. "
+                        "This helps when a whole copied folder might match another folder; it "
+                        "takes longer on large folders.");
         outer->Add(optionsBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
         auto* modeBox =
@@ -628,10 +836,22 @@ public:
         m_mode = new wxChoice(modeParent, wxID_ANY);
         for (const auto& entry : kModes) m_mode->Append(fromUtf8(entry.label));
         m_mode->SetSelection(mode_index_from_id(state.mode));
-        modeRow->Add(m_mode, 1, wxALIGN_CENTER_VERTICAL);
+        modeRow->Add(m_mode, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+        auto* modeHelp = theme::help_button(
+            modeParent, "What happens to duplicates",
+            "Choose what the De-duplicate button does:\n\n"
+            "- Move duplicates to a quarantine folder: the extra copies are moved to a folder you "
+            "choose and can be restored with Undo. Nothing is deleted.\n"
+            "- Copy unique files into a collection folder: files that appear once are copied to "
+            "the destination; duplicates stay where they are.\n"
+            "- Merge folders in place (advanced): combines folders. This is harder to undo and "
+            "asks for extra approval.",
+            wxSize(22, 22));
+        modeHelp->SetName("Help: What happens to duplicates");
+        modeRow->Add(modeHelp, 0, wxALIGN_CENTER_VERTICAL);
         modeBox->Add(modeRow, 0, wxEXPAND | wxALL, 6);
         m_hint = theme::hint(modeParent, mode_hint(selected_mode()));
-        m_hint->Wrap(520);
+        m_hint->Wrap(560);
         modeBox->Add(m_hint, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
         outer->Add(modeBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
@@ -641,7 +861,15 @@ public:
         m_perceptualEnabled = new wxCheckBox(
             perceptualParent, wxID_ANY, "Find visually similar images as well as exact duplicates");
         m_perceptualEnabled->SetValue(state.perceptual_hash_enabled);
-        perceptualBox->Add(m_perceptualEnabled, 0, wxALL, 6);
+        add_option_help(
+            perceptualBox, perceptualParent, m_perceptualEnabled, "Visually similar images",
+            "Perceptual matching is off by default and only runs when you tick this box. It "
+            "compares a small grayscale fingerprint of each image. It finds visually similar "
+            "images that are not byte-identical, so they are listed separately from exact "
+            "duplicates. A visually similar match is treated as a duplicate for the Unique files "
+            "list and can be de-duplicated after you review it; nothing happens automatically. "
+            "The suggested copy to keep follows the size preference below. Larger grids compare "
+            "finer detail but produce more hash bits.");
 
         auto* perceptualRow = new wxBoxSizer(wxHORIZONTAL);
         perceptualRow->Add(new wxStaticText(perceptualParent, wxID_ANY, "Hash grid size:"), 0,
@@ -652,26 +880,52 @@ public:
         m_perceptualSize->Append("24 x 24");
         m_perceptualSize->Append("32 x 32");
         m_perceptualSize->Append("Custom (larger than 32)");
+        m_perceptualSize->Append("Actual image size (computationally expensive)");
         int sizeIndex = 1;
         if (state.perceptual_hash_size == 8) sizeIndex = 0;
         else if (state.perceptual_hash_size == 16) sizeIndex = 1;
         else if (state.perceptual_hash_size == 24) sizeIndex = 2;
         else if (state.perceptual_hash_size == 32) sizeIndex = 3;
         else if (state.perceptual_hash_size > 32) sizeIndex = 4;
+        else if (state.perceptual_hash_size == 0) sizeIndex = 5;
         m_perceptualSize->SetSelection(sizeIndex);
-        perceptualRow->Add(m_perceptualSize, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
-        m_perceptualCustom = new wxSpinCtrl(
-            perceptualParent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(90, -1),
-            wxSP_ARROW_KEYS, 33, PerceptualHasher::kMaxSize,
-            state.perceptual_hash_size > 32 ? state.perceptual_hash_size : 48);
+        perceptualRow->Add(m_perceptualSize, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+
+        // The custom size controls (- / value / +) exist only when Custom is chosen.
+        m_customPanel = new wxPanel(perceptualParent, wxID_ANY);
+        m_customPanel->SetBackgroundColour(theme::kWindowBg);
+        auto* customRow = new wxBoxSizer(wxHORIZONTAL);
+        auto* customMinus = theme::secondary_button(m_customPanel, wxID_ANY, "-");
+        customMinus->SetMinSize(wxSize(42, 28));
+        customMinus->SetToolTip("Decrease the custom grid size by 1");
+        m_perceptualCustom = new wxTextCtrl(
+            m_customPanel, wxID_ANY,
+            wxString::Format("%d", state.perceptual_hash_size > 32
+                                           ? state.perceptual_hash_size
+                                           : 48),
+            wxDefaultPosition, wxSize(58, -1), wxTE_PROCESS_ENTER | wxTE_CENTRE);
         m_perceptualCustom->SetToolTip("Custom grid size (33 to 128)");
-        m_perceptualCustom->Enable(sizeIndex == 4);
-        perceptualRow->Add(m_perceptualCustom, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
-        auto* perceptualPreview = theme::secondary_button(perceptualParent, wxID_ANY,
-                                                          "Preview and test...");
-        perceptualPreview->SetToolTip(
-            "Preview the gallery sample at 8, 16, 24 and 32, and test your own images");
-        perceptualRow->Add(perceptualPreview, 0, wxALIGN_CENTER_VERTICAL);
+        auto* customPlus = theme::secondary_button(m_customPanel, wxID_ANY, "+");
+        customPlus->SetMinSize(wxSize(42, 28));
+        customPlus->SetToolTip("Increase the custom grid size by 1");
+        customRow->Add(customMinus, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
+        customRow->Add(m_perceptualCustom, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
+        customRow->Add(customPlus, 0, wxALIGN_CENTER_VERTICAL);
+        m_customPanel->SetSizer(customRow);
+        m_customPanel->Show(sizeIndex == 4);
+        perceptualRow->Add(m_customPanel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+
+        auto* perceptualRowHelp = theme::help_button(
+            perceptualParent, "Hash grid size",
+            "How much detail the perceptual fingerprint keeps. 8x8 compares very rough shapes "
+            "and 128x128 compares fine detail. Custom lets you choose any size from 33 to 128 with "
+            "the - and + buttons. Actual image size compares the smaller image at its real pixel "
+            "size, resizing the larger image in memory first; it is much slower and is useful for "
+            "images with text.",
+            wxSize(22, 22));
+        perceptualRowHelp->SetName("Help: Hash grid size");
+        perceptualRow->AddStretchSpacer(1);
+        perceptualRow->Add(perceptualRowHelp, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
         perceptualBox->Add(perceptualRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
 
         auto* keepPreferenceRow = new wxBoxSizer(wxHORIZONTAL);
@@ -686,18 +940,41 @@ public:
         m_perceptualKeep->SetToolTip(
             "Image size means pixel width x height; if equal, file size decides");
         keepPreferenceRow->Add(m_perceptualKeep, 0, wxALIGN_CENTER_VERTICAL);
+        keepPreferenceRow->AddStretchSpacer(1);
+        auto* keepHelp = theme::help_button(
+            perceptualParent, "Which copy to suggest keeping",
+            "When two similar images have different sizes, the result marks one as the suggested "
+            "copy to keep. Choose whether the larger image or the smaller image is suggested. "
+            "This is only a suggestion; you can still untick any copy before de-duplicating.",
+            wxSize(22, 22));
+        keepHelp->SetName("Help: Which copy to suggest keeping");
+        keepPreferenceRow->Add(keepHelp, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
         perceptualBox->Add(keepPreferenceRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
 
-        auto* perceptualHint = theme::hint(
-            perceptualParent,
-            "Perceptual matching is off by default and only runs when you tick this box. It "
-            "compares a small grayscale fingerprint of each image. It finds visually similar "
-            "images that are not byte-identical, so they are listed separately and are never "
-            "de-duplicated automatically. The suggested copy to keep follows the size "
-            "preference above. Larger grids compare finer detail.");
-        perceptualHint->Wrap(540);
-        perceptualBox->Add(perceptualHint, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
+        auto* previewRow = new wxBoxSizer(wxHORIZONTAL);
+        auto* perceptualPreview = theme::secondary_button(perceptualParent, wxID_ANY,
+                                                          "Preview and test...");
+        perceptualPreview->SetToolTip(
+            "Load images to compare their hashes at every grid size, including actual image size");
+        previewRow->Add(perceptualPreview, 0, wxALIGN_CENTER_VERTICAL);
+        previewRow->AddStretchSpacer(1);
+        perceptualBox->Add(previewRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
         outer->Add(perceptualBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
+
+        auto* webpBox =
+            new wxStaticBoxSizer(theme::group_box(this, "WebP images"), wxVERTICAL);
+        auto* webpParent = webpBox->GetStaticBox();
+        m_convertWebp = new wxCheckBox(
+            webpParent, wxID_ANY, "Automatically convert WebP files to PNG (keeps a backup)");
+        m_convertWebp->SetValue(state.convert_webp_to_png);
+        add_option_help(
+            webpBox, webpParent, m_convertWebp, "Automatically convert WebP to PNG",
+            "This option is off by default. When ticked, every WebP image found during a search "
+            "is moved into a folder named webp_bkp beside it, and a PNG copy is saved where the "
+            "WebP file used to be. Your original WebP files are kept in webp_bkp. When the "
+            "search finishes, a message tells you where those backup folders are. Every "
+            "conversion is logged in the application log and in this workspace.");
+        outer->Add(webpBox, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
         auto* workspaceBox =
             new wxStaticBoxSizer(theme::group_box(this, "Workspace folder"), wxVERTICAL);
@@ -719,13 +996,10 @@ public:
                             0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 6);
         outer->Add(workspaceBox, 0, wxEXPAND | wxALL, 12);
 
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 12);
+        // No bottom Close button: the title bar already provides one.
         SetSizerAndFit(outer);
         theme::apply_dark_labels(this);
-        SetMinSize(wxSize(560, -1));
+        SetMinSize(wxSize(620, -1));
         CentreOnParent();
 
         m_hidden->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& event) {
@@ -756,25 +1030,73 @@ public:
             m_state.perceptual_keep_smaller = m_perceptualKeep->GetSelection() == 1;
             changed();
         });
-        m_perceptualSize->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) {
+        m_convertWebp->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& event) {
+            m_state.convert_webp_to_png = event.IsChecked();
+            changed();
+        });
+        auto set_custom_value = [this](int value) {
+            value = std::clamp(value, 33, PerceptualHasher::kMaxSize);
+            m_perceptualCustom->SetValue(wxString::Format("%d", value));
+            if (m_perceptualSize->GetSelection() == 4) {
+                m_state.perceptual_hash_size = value;
+                changed();
+            }
+        };
+        auto read_custom_value = [this]() {
+            long value = 48;
+            m_perceptualCustom->GetValue().ToLong(&value);
+            return std::clamp(static_cast<int>(value), 33, PerceptualHasher::kMaxSize);
+        };
+        m_perceptualSize->Bind(wxEVT_CHOICE, [this, set_custom_value](wxCommandEvent&) {
             const int index = m_perceptualSize->GetSelection();
-            m_perceptualCustom->Enable(index == 4);
+            m_customPanel->Show(index == 4);
             if (index >= 0 && index <= 3) {
                 static const int kSizes[] = {8, 16, 24, 32};
                 m_state.perceptual_hash_size = kSizes[index];
+            } else if (index == 4) {
+                m_state.perceptual_hash_size = std::clamp(
+                    m_state.perceptual_hash_size > 32 ? m_state.perceptual_hash_size : 48, 33,
+                    PerceptualHasher::kMaxSize);
+                m_perceptualCustom->SetValue(
+                    wxString::Format("%d", m_state.perceptual_hash_size));
             } else {
-                m_state.perceptual_hash_size = m_perceptualCustom->GetValue();
+                // 0 is the "Actual image size" choice.
+                m_state.perceptual_hash_size = 0;
             }
             changed();
+            Layout();
         });
-        m_perceptualCustom->Bind(wxEVT_SPINCTRL, [this](wxSpinEvent&) {
+        customMinus->Bind(wxEVT_BUTTON, [this, set_custom_value, read_custom_value](wxCommandEvent&) {
+            if (m_perceptualSize->GetSelection() == 4) {
+                set_custom_value(read_custom_value() - 1);
+            }
+        });
+        customPlus->Bind(wxEVT_BUTTON, [this, set_custom_value, read_custom_value](wxCommandEvent&) {
+            if (m_perceptualSize->GetSelection() == 4) {
+                set_custom_value(read_custom_value() + 1);
+            }
+        });
+        m_perceptualCustom->Bind(wxEVT_TEXT, [this, read_custom_value](wxCommandEvent&) {
             if (m_perceptualSize->GetSelection() != 4) return;
-            m_state.perceptual_hash_size = m_perceptualCustom->GetValue();
+            m_state.perceptual_hash_size = read_custom_value();
             changed();
+        });
+        m_perceptualCustom->Bind(wxEVT_TEXT_ENTER, [this, set_custom_value, read_custom_value](
+                                                             wxCommandEvent&) {
+            if (m_perceptualSize->GetSelection() == 4) {
+                set_custom_value(read_custom_value());
+            }
+        });
+        m_perceptualCustom->Bind(wxEVT_KILL_FOCUS, [this, set_custom_value, read_custom_value](
+                                                      wxFocusEvent& event) {
+            event.Skip();
+            if (m_perceptualSize->GetSelection() == 4) {
+                set_custom_value(read_custom_value());
+            }
         });
         perceptualPreview->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             const int custom = m_perceptualSize->GetSelection() == 4
-                                   ? m_perceptualCustom->GetValue()
+                                   ? m_state.perceptual_hash_size
                                    : m_state.perceptual_hash_size;
             PerceptualPreviewDialog dialog(this, custom);
             dialog.ShowModal();
@@ -812,8 +1134,10 @@ private:
     wxStaticText* m_hint = nullptr;
     wxCheckBox* m_perceptualEnabled = nullptr;
     wxChoice* m_perceptualSize = nullptr;
-    wxSpinCtrl* m_perceptualCustom = nullptr;
+    wxPanel* m_customPanel = nullptr;
+    wxTextCtrl* m_perceptualCustom = nullptr;
     wxChoice* m_perceptualKeep = nullptr;
+    wxCheckBox* m_convertWebp = nullptr;
     wxTextCtrl* m_workspacePath = nullptr;
 };
 
@@ -1206,6 +1530,8 @@ void ScanTab::persist_workspace() {
         latest.perceptual_hash_enabled = m_workspace.perceptual_hash_enabled;
         latest.perceptual_hash_size = m_workspace.perceptual_hash_size;
         latest.perceptual_keep_smaller = m_workspace.perceptual_keep_smaller;
+        latest.convert_webp_to_png = m_workspace.convert_webp_to_png;
+        latest.webp_conversion_log = m_workspace.webp_conversion_log;
         latest.scan_interrupted = m_workspace.scan_interrupted;
         m_workspace = latest;
     }
@@ -1286,11 +1612,15 @@ bool ScanTab::journal_has_interrupted() const {
 void ScanTab::refresh_controls() {
     const bool idle = !m_busy;
     const bool haveResults = m_scan != nullptr && m_classification != nullptr && !m_results_stale;
+    bool hasPerceptualGroups = false;
+    if (haveResults && m_resultView && m_resultView->perceptual_group_count() > 0) {
+        hasPerceptualGroups = true;
+    }
     const bool actionable =
         haveResults &&
         (selected_mode() == ActionMode::CreateUniqueCollection
              ? !m_classification->grouping.unique_files.empty()
-             : !m_classification->grouping.groups.empty());
+             : (!m_classification->grouping.groups.empty() || hasPerceptualGroups));
     const bool undoable = journal_has_undoable();
     const bool interrupted = journal_has_interrupted();
 
@@ -1416,6 +1746,10 @@ void ScanTab::on_options(wxCommandEvent&) {
     const bool hiddenBefore = m_workspace.include_hidden;
     const bool crossBefore = m_workspace.cross_boundaries;
     const bool treesBefore = m_workspace.compare_trees;
+    const bool perceptualBefore = m_workspace.perceptual_hash_enabled;
+    const int perceptualSizeBefore = m_workspace.perceptual_hash_size;
+    const bool keepSmallerBefore = m_workspace.perceptual_keep_smaller;
+    const bool webpBefore = m_workspace.convert_webp_to_png;
     OptionsDialog dialog(
         this, m_workspace, [this] {
             persist_workspace();
@@ -1424,7 +1758,11 @@ void ScanTab::on_options(wxCommandEvent&) {
     dialog.ShowModal();
     persist_workspace();
     if (hiddenBefore != m_workspace.include_hidden || crossBefore != m_workspace.cross_boundaries ||
-        treesBefore != m_workspace.compare_trees) {
+        treesBefore != m_workspace.compare_trees ||
+        perceptualBefore != m_workspace.perceptual_hash_enabled ||
+        perceptualSizeBefore != m_workspace.perceptual_hash_size ||
+        keepSmallerBefore != m_workspace.perceptual_keep_smaller ||
+        webpBefore != m_workspace.convert_webp_to_png) {
         mark_results_stale("Search options changed. Search again to refresh the results.");
     }
     refresh_controls();
@@ -1445,10 +1783,12 @@ void ScanTab::on_scan(wxCommandEvent&) {
     request.include_hidden = m_workspace.include_hidden;
     request.cross_filesystem_boundaries = m_workspace.cross_boundaries;
     request.include_tree_fingerprints = m_workspace.compare_trees;
+    request.multithreading_enabled = Settings::getInstance().multithreading_enabled;
     request.hash_buffer_size = Settings::getInstance().hash_buffer_size;
     request.perceptual_hash_enabled = m_workspace.perceptual_hash_enabled;
     request.perceptual_hash_size = m_workspace.perceptual_hash_size;
     request.perceptual_keep_smaller = m_workspace.perceptual_keep_smaller;
+    request.convert_webp_to_png = m_workspace.convert_webp_to_png;
     request.journal_path = m_workspace.journal_path();
 
     // A rescan that follows an operation refreshes the list quietly; only a
@@ -1659,15 +1999,33 @@ void ScanTab::on_operation_done(wxThreadEvent& event) {
     if (!payload) return;
     const OperationResult& result = *payload;
 
+    // WebP conversion activity is logged into the workspace file as well as the
+    // application log, and the user is told where the moved originals are.
+    if (!result.webp_log.empty()) {
+        m_workspace.webp_conversion_log.insert(m_workspace.webp_conversion_log.end(),
+                                               result.webp_log.begin(), result.webp_log.end());
+        persist_workspace();
+    }
+    auto notify_webp_backups = [this, &result]() {
+        if (result.webp_backup_dirs.empty()) return;
+        wxString message = "WebP files were moved to these backup folders (webp_bkp):\n";
+        for (const auto& folder : result.webp_backup_dirs) {
+            message += "\n" + fromUtf8(folder);
+        }
+        wxMessageBox(message, "WebP files converted to PNG", wxOK | wxICON_INFORMATION, this);
+    };
+
     if (result.kind == OperationKind::Scan) {
         if (result.cancelled) {
             set_status("Search cancelled. Nothing was changed.");
+            notify_webp_backups();
             return;
         }
         if (!result.success || !result.scan || !result.classification || !result.report) {
             set_status("The search failed.", true);
             wxMessageBox("The search could not be completed:\n" + fromUtf8(result.error),
                          "Search failed", wxOK | wxICON_ERROR, this);
+            notify_webp_backups();
             refresh_controls();
             return;
         }
@@ -1711,11 +2069,14 @@ void ScanTab::on_operation_done(wxThreadEvent& event) {
             message += "\n\nThe search was NOT complete - see the unreadable entries before "
                        "de-duplicating.";
         }
+        Logger::getInstance().log(LogLevel::Info,
+                                  "Search complete: " + toUtf8(message));
         if (!m_scanSilent) {
             wxMessageBox(message, "Search complete",
                          wxOK | (m_report->scan_complete ? wxICON_INFORMATION : wxICON_WARNING),
                          this);
         }
+        notify_webp_backups();
         return;
     }
 

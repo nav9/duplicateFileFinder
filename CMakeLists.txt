@@ -13,6 +13,8 @@ endif()
 
 enable_testing()
 
+find_package(Threads REQUIRED)
+
 # Warnings are applied per project target (never globally) so that the vendored
 # BLAKE3 C/assembly sources are not forced through our C++ warning policy.
 function(dupli_enable_warnings target)
@@ -33,6 +35,52 @@ add_subdirectory(tests)
 # GUI is optional and isolated: nothing outside src/gui may depend on wxWidgets.
 find_package(wxWidgets QUIET COMPONENTS core base)
 if(wxWidgets_FOUND)
+    # OpenCV supplies image decoding (including WebP), resizing, PNG encoding,
+    # and video frame decoding for the GUI. Prefer a system install; fall back
+    # to the vendored unpacked Linux libraries in third_party/opencv when
+    # OpenCV is not installed system wide (so the application still builds on
+    # machines without root access).
+    find_package(OpenCV QUIET COMPONENTS core imgproc imgcodecs videoio)
+    set(DUPLI_OPENCV_TARGETS "")
+    if(NOT OpenCV_FOUND)
+        find_path(DUPLI_OPENCV_INCLUDE_DIR opencv2/core.hpp
+                  PATHS ${CMAKE_SOURCE_DIR}/third_party/opencv/include NO_DEFAULT_PATH)
+        find_library(DUPLI_OPENCV_CORE_LIB NAMES libopencv_core.so.4.5d opencv_core
+                     PATHS ${CMAKE_SOURCE_DIR}/third_party/opencv/lib NO_DEFAULT_PATH)
+        find_library(DUPLI_OPENCV_IMGPROC_LIB NAMES libopencv_imgproc.so.4.5d opencv_imgproc
+                     PATHS ${CMAKE_SOURCE_DIR}/third_party/opencv/lib NO_DEFAULT_PATH)
+        find_library(DUPLI_OPENCV_IMGCODECS_LIB NAMES libopencv_imgcodecs.so.4.5d opencv_imgcodecs
+                     PATHS ${CMAKE_SOURCE_DIR}/third_party/opencv/lib NO_DEFAULT_PATH)
+        find_library(DUPLI_OPENCV_VIDEOIO_LIB NAMES libopencv_videoio.so.4.5d opencv_videoio
+                     PATHS ${CMAKE_SOURCE_DIR}/third_party/opencv/lib NO_DEFAULT_PATH)
+        if(DUPLI_OPENCV_INCLUDE_DIR AND DUPLI_OPENCV_CORE_LIB AND
+           DUPLI_OPENCV_IMGPROC_LIB AND DUPLI_OPENCV_IMGCODECS_LIB AND
+           DUPLI_OPENCV_VIDEOIO_LIB)
+            add_library(dupli_opencv_core SHARED IMPORTED)
+            set_target_properties(dupli_opencv_core PROPERTIES
+                IMPORTED_LOCATION "${DUPLI_OPENCV_CORE_LIB}"
+                INTERFACE_INCLUDE_DIRECTORIES "${DUPLI_OPENCV_INCLUDE_DIR}")
+            add_library(dupli_opencv_imgproc SHARED IMPORTED)
+            set_target_properties(dupli_opencv_imgproc PROPERTIES
+                IMPORTED_LOCATION "${DUPLI_OPENCV_IMGPROC_LIB}"
+                INTERFACE_LINK_LIBRARIES dupli_opencv_core
+                INTERFACE_INCLUDE_DIRECTORIES "${DUPLI_OPENCV_INCLUDE_DIR}")
+            add_library(dupli_opencv_imgcodecs SHARED IMPORTED)
+            set_target_properties(dupli_opencv_imgcodecs PROPERTIES
+                IMPORTED_LOCATION "${DUPLI_OPENCV_IMGCODECS_LIB}"
+                INTERFACE_LINK_LIBRARIES "dupli_opencv_imgproc;dupli_opencv_core"
+                INTERFACE_INCLUDE_DIRECTORIES "${DUPLI_OPENCV_INCLUDE_DIR}")
+            add_library(dupli_opencv_videoio SHARED IMPORTED)
+            set_target_properties(dupli_opencv_videoio PROPERTIES
+                IMPORTED_LOCATION "${DUPLI_OPENCV_VIDEOIO_LIB}"
+                INTERFACE_LINK_LIBRARIES "dupli_opencv_imgcodecs;dupli_opencv_imgproc;dupli_opencv_core"
+                INTERFACE_INCLUDE_DIRECTORIES "${DUPLI_OPENCV_INCLUDE_DIR}")
+            set(DUPLI_OPENCV_TARGETS dupli_opencv_videoio dupli_opencv_imgcodecs
+                dupli_opencv_imgproc dupli_opencv_core)
+            set(OpenCV_FOUND TRUE)
+            message(STATUS "OpenCV found in third_party/opencv")
+        endif()
+    endif()
     include(${wxWidgets_USE_FILE})
     add_subdirectory(src/gui)
     message(STATUS "wxWidgets found: GUI target dupli_gui will be built")

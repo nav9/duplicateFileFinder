@@ -90,6 +90,8 @@ bool Settings::load() {
         (*parsed)["scanning"]["cross_boundaries"].as_bool(follow_filesystem_boundaries);
     compare_whole_trees =
         (*parsed)["scanning"]["compare_trees"].as_bool(compare_whole_trees);
+    multithreading_enabled =
+        (*parsed)["scanning"]["multithreading_enabled"].as_bool(multithreading_enabled);
 
     const double bufferValue = (*parsed)["scanning"]["hash_buffer_size"].as_double(
         static_cast<double>(hash_buffer_size));
@@ -104,7 +106,8 @@ bool Settings::load() {
         perceptual_hash_enabled);
     const double hashSize = (*parsed)["duplicates"]["perceptual_hash_size"].as_double(
         static_cast<double>(perceptual_hash_size));
-    if (hashSize >= 4.0 && hashSize <= 128.0) {
+    // 0 is the "Actual image size" choice; positive values are fixed grid sizes.
+    if (hashSize == 0.0 || (hashSize >= 4.0 && hashSize <= 128.0)) {
         perceptual_hash_size = static_cast<int>(hashSize);
     }
     perceptual_keep_smaller = (*parsed)["duplicates"]["perceptual_keep_smaller"].as_bool(
@@ -157,6 +160,7 @@ bool Settings::save() {
     scanning.set("include_hidden", show_hidden_entries);
     scanning.set("cross_boundaries", follow_filesystem_boundaries);
     scanning.set("compare_trees", compare_whole_trees);
+    scanning.set("multithreading_enabled", multithreading_enabled);
     scanning.set("hash_buffer_size", hash_buffer_size);
 
     json::Value duplicates;
@@ -234,6 +238,7 @@ void Settings::resetToDefaults() {
     show_hidden_entries = true;
     follow_filesystem_boundaries = false;
     compare_whole_trees = true;
+    multithreading_enabled = true;
     hash_buffer_size = 65536;
     default_mode = "quarantine";
     perceptual_hash_enabled = false;
@@ -248,7 +253,7 @@ void Settings::resetToDefaults() {
     sentences_start_marker.clear();
     sentences_end_marker.clear();
     useless_custom_patterns.clear();
-    logging_enabled = false;
+    logging_enabled = true;
     log_level = "Info";
     log_max_file_size = 10485760;
     log_max_files = 5;

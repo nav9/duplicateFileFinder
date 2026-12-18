@@ -144,10 +144,13 @@ WorkspaceState WorkspaceStore::load(const std::string& id) {
     if (state.mode.empty()) state.mode = "quarantine";
     state.perceptual_hash_enabled = root["perceptual_hash_enabled"].as_bool(false);
     state.perceptual_hash_size = static_cast<int>(root["perceptual_hash_size"].as_int(16));
-    if (state.perceptual_hash_size < 4 || state.perceptual_hash_size > 128) {
+    if (state.perceptual_hash_size != 0 &&
+        (state.perceptual_hash_size < 4 || state.perceptual_hash_size > 128)) {
         state.perceptual_hash_size = 16;
     }
     state.perceptual_keep_smaller = root["perceptual_keep_smaller"].as_bool(false);
+    state.convert_webp_to_png = root["convert_webp_to_png"].as_bool(false);
+    state.webp_conversion_log = read_string_array(root["webp_conversion_log"]);
     state.scan_interrupted = root["scan_interrupted"].as_bool(false);
 
     state.useless_roots = read_string_array(root["useless_roots"]);
@@ -210,6 +213,8 @@ bool WorkspaceStore::save(WorkspaceState& state, std::string* error) {
     root.set("perceptual_hash_enabled", state.perceptual_hash_enabled);
     root.set("perceptual_hash_size", state.perceptual_hash_size);
     root.set("perceptual_keep_smaller", state.perceptual_keep_smaller);
+    root.set("convert_webp_to_png", state.convert_webp_to_png);
+    root.set("webp_conversion_log", string_array(state.webp_conversion_log));
     root.set("scan_interrupted", state.scan_interrupted);
     root.set("useless_roots", string_array(state.useless_roots));
     root.set("useless_presets", int_array(state.useless_presets));
@@ -290,6 +295,7 @@ WorkspaceState WorkspaceStore::create(const std::string& name) {
     state.perceptual_hash_enabled = settings.perceptual_hash_enabled;
     state.perceptual_hash_size = settings.perceptual_hash_size;
     state.perceptual_keep_smaller = settings.perceptual_keep_smaller;
+    state.convert_webp_to_png = false;
     state.useless_include_hidden = settings.show_hidden_entries;
     state.useless_cross_boundaries = settings.follow_filesystem_boundaries;
     state.useless_custom_patterns = settings.useless_custom_patterns;

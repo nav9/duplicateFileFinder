@@ -2,6 +2,7 @@
 
 #include "dupli/gui/async_task.hpp"
 #include "dupli/gui/file_dialog_helper.hpp"
+#include "dupli/gui/logger.hpp"
 #include "dupli/gui/operation_thread.hpp"
 #include "dupli/gui/settings.hpp"
 #include "dupli/gui/theme.hpp"
@@ -11,18 +12,119 @@
 #include <wx/checkbox.h>
 #include <wx/dcbuffer.h>
 #include <wx/listbox.h>
+#include <wx/listctrl.h>
 #include <wx/msgdlg.h>
+#include <wx/textdlg.h>
 #include <wx/sizer.h>
 #include <wx/statbox.h>
 #include <wx/textctrl.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <utility>
 
 namespace dupli {
 namespace gui {
+
+/// A scrollable list of checkbox rows with an unmistakable selected-row
+/// highlight, used wherever matches or quarantine entries are listed.
+class CheckRowList : public wxScrolledWindow {
+public:
+    CheckRowList(wxWindow* parent, const wxString& helpTitle, const wxString& helpText)
+        : wxScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                           wxVSCROLL | wxHSCROLL),
+          m_helpTitle(helpTitle),
+          m_helpText(helpText) {
+        theme::apply_field(this);
+        SetScrollRate(12, 12);
+        m_sizer = new wxBoxSizer(wxVERTICAL);
+        SetSizer(m_sizer);
+    }
+
+    void Clear() {
+        m_sizer->Clear(true);
+        m_rows.clear();
+        m_selected = -1;
+        Layout();
+        FitInside();
+    }
+
+    unsigned int GetCount() const { return static_cast<unsigned int>(m_rows.size()); }
+
+    bool IsChecked(unsigned int index) const {
+        return index < m_rows.size() && m_rows[index].check->IsChecked();
+    }
+
+    void Check(unsigned int index, bool value) {
+        if (index < m_rows.size()) m_rows[index].check->SetValue(value);
+    }
+
+    void Append(const wxString& label, bool checked = false) {
+        auto* panel = new wxPanel(this, wxID_ANY);
+        panel->SetBackgroundColour(theme::kFieldBg);
+        auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
+        auto* check = new wxCheckBox(panel, wxID_ANY, label);
+        check->SetValue(checked);
+        check->SetBackgroundColour(theme::kFieldBg);
+        check->SetForegroundColour(theme::kText);
+        rowSizer->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+        if (!m_helpText.empty()) {
+            auto* help = theme::help_button(panel, m_helpTitle, m_helpText, wxSize(20, 20));
+            help->SetName("Help: " + m_helpTitle);
+            rowSizer->Add(help, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 2);
+        }
+        rowSizer->AddStretchSpacer(1);
+        panel->SetSizer(rowSizer);
+        m_sizer->Add(panel, 0, wxEXPAND | wxTOP | wxBOTTOM, 2);
+        const long index = static_cast<long>(m_rows.size());
+        m_rows.push_back({panel, check});
+        panel->Bind(wxEVT_LEFT_DOWN, [this, index](wxMouseEvent& event) {
+            select(index);
+            event.Skip();
+        });
+        check->Bind(wxEVT_LEFT_DOWN, [this, index](wxMouseEvent& event) {
+            select(index);
+            event.Skip();
+        });
+        check->Bind(wxEVT_CHECKBOX, [this, index](wxCommandEvent& event) {
+            select(index);
+            if (m_onChange) m_onChange();
+            event.Skip();
+        });
+        Layout();
+        FitInside();
+    }
+
+    void set_on_change(std::function<void()> callback) { m_onChange = std::move(callback); }
+
+private:
+    struct Row {
+        wxPanel* panel = nullptr;
+        wxCheckBox* check = nullptr;
+    };
+
+    void select(long index) {
+        m_selected = index;
+        for (size_t row = 0; row < m_rows.size(); ++row) {
+            const bool active = static_cast<long>(row) == m_selected;
+            const wxColour background = active ? theme::kAccent : theme::kFieldBg;
+            m_rows[row].panel->SetBackgroundColour(background);
+            m_rows[row].check->SetBackgroundColour(background);
+            m_rows[row].check->SetForegroundColour(active ? *wxWHITE : theme::kText);
+            m_rows[row].panel->Refresh();
+            m_rows[row].check->Refresh();
+        }
+    }
+
+    wxBoxSizer* m_sizer = nullptr;
+    std::vector<Row> m_rows;
+    std::function<void()> m_onChange;
+    wxString m_helpTitle;
+    wxString m_helpText;
+    long m_selected = -1;
+};
 
 namespace {
 
@@ -44,6 +146,21 @@ wxBitmap transport_bitmap(bool pause) {
     return bitmap;
 }
 
+void style_folder_selection(wxListCtrl* list, long selected) {
+    if (!list) return;
+    for (long row = 0; row < list->GetItemCount(); ++row) {
+        const bool active = row == selected;
+        list->SetItemBackgroundColour(row, active ? theme::kAccent : theme::kFieldBg);
+        list->SetItemTextColour(row, active ? *wxWHITE : theme::kText);
+    }
+    list->Refresh();
+}
+
+long selected_folder_row(wxListCtrl* list) {
+    if (!list) return -1;
+    return list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+}
+
 /// Folder list for the useless-file search. Changes save immediately.
 class UselessFoldersDialog : public wxDialog {
 public:
@@ -56,12 +173,16 @@ public:
           m_crossBoundaries(crossBoundaries),
           m_onChanged(std::move(onChanged)) {
         theme::apply_page(this);
+        SetEscapeId(wxID_CANCEL);
         auto* outer = new wxBoxSizer(wxVERTICAL);
         outer->Add(theme::page_title(this, "Folders to search"), 0, wxALL, 12);
-        outer->Add(theme::hint(this, "Changes save immediately. Symlinks are never followed."), 0,
-                   wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
+        outer->Add(theme::hint(this, "Changes save immediately. Symlinks are never followed. "
+                                     "Double-click a folder path to edit it."),
+                   0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
 
-        m_list = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 220));
+        m_list = new wxListCtrl(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 220),
+                                wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_NO_HEADER);
+        m_list->InsertColumn(0, "Folder", wxLIST_FORMAT_LEFT, 600);
         theme::apply_field(m_list);
         outer->Add(m_list, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
@@ -78,23 +199,46 @@ public:
         auto* optionsParent = options->GetStaticBox();
         auto* hidden = new wxCheckBox(optionsParent, wxID_ANY, "Include hidden files and folders");
         hidden->SetValue(includeHidden);
+        auto* hiddenRow = new wxBoxSizer(wxHORIZONTAL);
+        hiddenRow->Add(hidden, 0, wxALIGN_CENTER_VERTICAL);
+        hiddenRow->Add(theme::help_button(
+                           optionsParent, "Hidden files and folders",
+                           "Hidden files and folders start with a dot, such as .cache. Tick this "
+                           "to check them too; untick it to skip them."),
+                       0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+        hiddenRow->AddStretchSpacer(1);
+        options->Add(hiddenRow, 0, wxEXPAND | wxALL, 6);
         auto* cross =
             new wxCheckBox(optionsParent, wxID_ANY, "Cross filesystem/mount boundaries");
         cross->SetValue(crossBoundaries);
-        options->Add(hidden, 0, wxALL, 6);
-        options->Add(cross, 0, wxALL, 6);
+        auto* crossRow = new wxBoxSizer(wxHORIZONTAL);
+        crossRow->Add(cross, 0, wxALIGN_CENTER_VERTICAL);
+        crossRow->Add(theme::help_button(
+                          optionsParent, "Cross filesystem boundaries",
+                          "A filesystem is one disk or partition. Leave this unticked to search only "
+                          "on the disk that contains each chosen folder; tick it to also search "
+                          "other disks."),
+                      0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+        crossRow->AddStretchSpacer(1);
+        options->Add(crossRow, 0, wxEXPAND | wxALL, 6);
         outer->Add(options, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
-        auto* footer = new wxBoxSizer(wxHORIZONTAL);
-        footer->AddStretchSpacer(1);
-        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(footer, 0, wxEXPAND | wxALL, 12);
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
         theme::apply_dark_labels(this);
         SetMinSize(wxSize(560, 480));
         CentreOnParent();
         refresh();
 
+        m_list->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent& event) {
+            style_folder_selection(m_list, event.GetIndex());
+        });
+        m_list->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) {
+            style_folder_selection(m_list, selected_folder_row(m_list));
+        });
+        m_list->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent& event) {
+            edit_folder(event.GetIndex());
+        });
         add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             const std::string path =
                 FileDialogHelper::ShowBrowseFolderDialog(this, "Choose a folder to search");
@@ -105,10 +249,8 @@ public:
             if (m_onChanged) m_onChanged();
         });
         remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            const int selection = m_list->GetSelection();
-            if (selection == wxNOT_FOUND || static_cast<size_t>(selection) >= m_roots.size()) {
-                return;
-            }
+            const long selection = selected_folder_row(m_list);
+            if (selection < 0 || static_cast<size_t>(selection) >= m_roots.size()) return;
             m_roots.erase(m_roots.begin() + selection);
             refresh();
             if (m_onChanged) m_onChanged();
@@ -130,15 +272,45 @@ public:
 
 private:
     void refresh() {
-        m_list->Clear();
-        for (const auto& path : m_roots) m_list->Append(fromUtf8(path));
+        m_list->DeleteAllItems();
+        for (size_t index = 0; index < m_roots.size(); ++index) {
+            const long row = m_list->InsertItem(static_cast<long>(index), fromUtf8(m_roots[index]));
+            m_list->SetItemBackgroundColour(row, theme::kFieldBg);
+            m_list->SetItemTextColour(row, theme::kText);
+        }
+    }
+
+    void edit_folder(long row) {
+        if (row < 0 || static_cast<size_t>(row) >= m_roots.size()) return;
+        const std::string original = m_roots[static_cast<size_t>(row)];
+        wxTextEntryDialog prompt(this, "Edit the folder path (Enter confirms):", "Edit folder",
+                                 fromUtf8(original));
+        prompt.SetSize(wxSize(620, -1));
+        if (prompt.ShowModal() != wxID_OK) return;
+        const std::string edited = toUtf8(prompt.GetValue().Strip(wxString::both));
+        std::error_code error;
+        if (edited.empty() || !std::filesystem::is_directory(path_from_utf8(edited), error)) {
+            wxMessageBox("That folder path is not valid. The earlier path was kept:\n" +
+                             fromUtf8(original),
+                         "Invalid folder", wxOK | wxICON_ERROR, this);
+            return;
+        }
+        if (edited != original &&
+            std::find(m_roots.begin(), m_roots.end(), edited) != m_roots.end()) {
+            wxMessageBox("That folder is already in the list. The earlier path was kept.",
+                         "Duplicate folder", wxOK | wxICON_WARNING, this);
+            return;
+        }
+        m_roots[static_cast<size_t>(row)] = edited;
+        refresh();
+        if (m_onChanged) m_onChanged();
     }
 
     std::vector<std::string>& m_roots;
     bool& m_includeHidden;
     bool& m_crossBoundaries;
     std::function<void()> m_onChanged;
-    wxListBox* m_list = nullptr;
+    wxListCtrl* m_list = nullptr;
 };
 
 /// Presets, custom globs and the quarantine folder. Every change is applied and
@@ -161,9 +333,9 @@ public:
                    0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
 
         auto* scroll = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 320),
-                                            wxVSCROLL | wxBORDER_NONE);
+                                            wxVSCROLL | wxHSCROLL | wxBORDER_NONE);
         theme::apply_page(scroll);
-        scroll->SetScrollRate(0, 12);
+        scroll->SetScrollRate(12, 12);
         auto* inner = new wxBoxSizer(wxVERTICAL);
 
         const auto& presets = builtin_useless_patterns();
@@ -187,11 +359,19 @@ public:
                 auto* check = new wxCheckBox(
                     scroll, wxID_ANY, fromUtf8(preset.pattern + "  -  " + preset.label));
                 check->SetValue(m_enabled[index]);
-                wxString tooltip = fromUtf8(preset.description);
-                if (!preset.warning.empty()) tooltip += "\n\nCAUTION: " + fromUtf8(preset.warning);
-                check->SetToolTip(tooltip);
+                wxString explanation = fromUtf8(preset.description);
+                if (!preset.warning.empty()) {
+                    explanation += "\n\nCAUTION: " + fromUtf8(preset.warning);
+                }
+                check->SetToolTip(explanation);
                 check->SetForegroundColour(theme::kText);
-                inner->Add(check, 0, wxLEFT | wxRIGHT | wxTOP, 16);
+                auto* checkRow = new wxBoxSizer(wxHORIZONTAL);
+                checkRow->Add(check, 0, wxALIGN_CENTER_VERTICAL);
+                checkRow->Add(theme::help_button(scroll, preset.pattern, explanation,
+                                                 wxSize(20, 20)),
+                              0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+                checkRow->AddStretchSpacer(1);
+                inner->Add(checkRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
                 check->Bind(wxEVT_CHECKBOX, [this, index](wxCommandEvent& event) {
                     if (index < m_enabled.size()) m_enabled[index] = event.IsChecked();
                     if (m_onChanged) m_onChanged();
@@ -232,10 +412,7 @@ public:
         destinationBox->Add(destinationRow, 0, wxEXPAND | wxALL, 6);
         outer->Add(destinationBox, 0, wxEXPAND | wxALL, 12);
 
-        auto* footer = new wxBoxSizer(wxHORIZONTAL);
-        footer->AddStretchSpacer(1);
-        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(footer, 0, wxEXPAND | wxALL, 12);
+        // No bottom Close button: the title bar already provides one.
         SetSizer(outer);
         theme::apply_dark_labels(this);
         SetMinSize(wxSize(640, 520));
@@ -296,12 +473,15 @@ public:
                                      "existing file is never overwritten."),
                    0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 12);
 
-        m_list = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 300));
-        theme::apply_field(m_list);
+        m_list = new CheckRowList(
+            this, "Restore this file",
+            "Tick a file to move it back to its original path when you press Restore selected. "
+            "Untick it to leave it in the quarantine folder.");
+        m_list->SetMinSize(wxSize(-1, 300));
         for (size_t index = 0; index < m_entries.size(); ++index) {
             m_list->Append(wxFromPath(m_entries[index].source) + "   <-   " +
-                           wxFromPath(m_entries[index].destination));
-            m_list->Check(static_cast<unsigned int>(index), true);
+                               wxFromPath(m_entries[index].destination),
+                           true);
         }
         outer->Add(m_list, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
 
@@ -309,7 +489,6 @@ public:
         auto* undo = theme::primary_button(this, wxID_ANY, "Restore selected");
         footer->Add(undo, 0, wxRIGHT, 8);
         footer->AddStretchSpacer(1);
-        footer->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
         outer->Add(footer, 0, wxEXPAND | wxALL, 12);
         SetSizer(outer);
         theme::apply_dark_labels(this);
@@ -332,7 +511,7 @@ public:
 private:
     std::vector<QuarantinedEntry> m_entries;
     std::function<void(std::vector<QuarantinedEntry>)> m_onUndo;
-    wxCheckListBox* m_list = nullptr;
+    CheckRowList* m_list = nullptr;
 };
 
 bool path_is_inside(const std::filesystem::path& parent, const std::filesystem::path& child) {
@@ -415,8 +594,10 @@ void UselessFilesTab::create_controls() {
     m_selectionSummary = theme::hint(this);
     outer->Add(m_selectionSummary, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 10);
 
-    m_matches = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 320));
-    theme::apply_field(m_matches);
+    m_matches = new CheckRowList(
+        this, "Quarantine this file",
+        "Tick a found file to include it when you press Quarantine selected. Untick it to keep "
+        "the file where it is.");
     m_matches->SetToolTip("Every match is pre-selected. Untick anything you want to keep.");
     outer->Add(m_matches, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
 
@@ -435,7 +616,7 @@ void UselessFilesTab::create_controls() {
     Bind(EVT_DUPLI_ASYNC_DONE, &UselessFilesTab::on_task_done, this);
     Bind(EVT_DUPLI_OPERATION_DONE, &UselessFilesTab::on_operation_done, this);
     Bind(EVT_DUPLI_OPERATION_PROGRESS, &UselessFilesTab::on_progress, this);
-    m_matches->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent&) {
+    m_matches->set_on_change([this] {
         update_selection_summary();
         update_controls();
     });
@@ -619,6 +800,7 @@ void UselessFilesTab::on_scan(wxCommandEvent&) {
     options.roots = roots();
     options.include_hidden = m_includeHidden;
     options.cross_filesystem_boundaries = m_crossBoundaries;
+    options.multithreading_enabled = Settings::getInstance().multithreading_enabled;
     if (!m_destination.empty()) options.excludes.push_back(path_from_utf8(m_destination));
     options.max_entries = 500000;
 
@@ -785,16 +967,27 @@ void UselessFilesTab::apply_scan() {
     const auto& result = m_outcome->result;
     for (const auto& match : result.matches) {
         m_matches->Append(wxFromPath(match.entry.path) + "   -   " +
-                          format_bytes(match.entry.size) + "   -   " + fromUtf8(match.reason));
-        m_matches->Check(m_matches->GetCount() - 1, true);
+                              format_bytes(match.entry.size) + "   -   " + fromUtf8(match.reason),
+                          true);
     }
     update_selection_summary();
 
-    wxString status = format_count(result.matches.size()) + " file(s) found, " +
-                      format_bytes(result.total_bytes) + " total.";
-    if (!result.complete) status += " The scan was NOT complete; some folders could not be read.";
-    for (const auto& warning : result.warnings) status += " " + fromUtf8(warning);
-    set_status(status, !result.complete);
+    wxString summary = format_count(result.matches.size()) + " file(s) found, " +
+                       format_bytes(result.total_bytes) + " total.";
+    if (!result.complete) {
+        summary += " The scan was NOT complete; some folders could not be read.";
+    }
+    wxString full = summary;
+    for (const auto& warning : result.warnings) {
+        full += "\n\n" + fromUtf8(warning);
+    }
+    // Show the complete message in a dialog instead of squeezing it into the
+    // single status line, where an ellipsis could hide important warnings.
+    set_status(summary, !result.complete);
+    Logger::getInstance().log(result.complete ? LogLevel::Info : LogLevel::Warning,
+                              "Useless files scan: " + toUtf8(full));
+    wxMessageBox(full, "Useless files scan",
+                 wxOK | (result.complete ? wxICON_INFORMATION : wxICON_WARNING), this);
     update_controls();
 }
 

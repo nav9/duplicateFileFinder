@@ -21,6 +21,7 @@ namespace dupli {
 namespace gui {
 
 class AsyncTask;
+class CheckRowList;
 class OperationThread;
 
 // Useless Files: find generated cache/metadata files and move the ones the user
@@ -119,7 +120,7 @@ private:
     wxButton* m_selectNone = nullptr;
     wxButton* m_quarantine = nullptr;
     wxButton* m_undoHistory = nullptr;
-    wxCheckListBox* m_matches = nullptr;
+    CheckRowList* m_matches = nullptr;
     wxStaticText* m_status = nullptr;
     wxStaticText* m_selectionSummary = nullptr;
     wxGauge* m_gauge = nullptr;

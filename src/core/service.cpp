@@ -1,6 +1,8 @@
 #include "dupli/service.hpp"
 
 #include "dupli/fingerprint.hpp"
+#include "dupli/storage.hpp"
+#include "dupli/worker_pool.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -17,11 +19,14 @@ Result<ScanResult> DuplicateManagerService::scan(const ScanOptions& options) con
 
 Result<ClassificationResult> DuplicateManagerService::classify(
     const ScanResult& scan_result,
-    const std::function<void(const std::filesystem::path&)>& progress) const {
+    const std::function<void(const std::filesystem::path&)>& progress,
+    bool multithreading_enabled) const {
     ClassificationResult result;
+    const size_t workers =
+        storage_worker_count(scan_result.roots, multithreading_enabled);
 
     DuplicateGrouper grouper(m_fs, m_hasher);
-    result.grouping = grouper.group(scan_result.files(), 64 * 1024, progress);
+    result.grouping = grouper.group(scan_result.files(), 64 * 1024, progress, workers);
 
     // Relationships are derived from the already-computed digests instead of
     // re-hashing every file, so classification cannot disagree with the report.
@@ -35,21 +40,39 @@ Result<ClassificationResult> DuplicateManagerService::classify(
     }
 
     // Exact tree duplicates are certified only when both trees were fully read.
-    FolderFingerprinter fingerprinter(m_fs, m_hasher);
     std::vector<std::filesystem::path> directory_roots;
     for (const auto& root : scan_result.roots) {
         auto is_dir = m_fs.is_directory(root);
         if (is_dir.ok() && is_dir.value()) directory_roots.push_back(root);
     }
+    struct FingerprintOutcome {
+        bool ok = false;
+        std::string fingerprint;
+    };
+    std::vector<FingerprintOutcome> fingerprint_outcomes(directory_roots.size());
+    auto fingerprint_root = [&](size_t index) {
+        FolderFingerprinter fingerprinter(m_fs, m_hasher);
+        auto fingerprint = fingerprinter.fingerprint_tree(directory_roots[index]);
+        if (fingerprint.ok() && fingerprint.value().complete) {
+            fingerprint_outcomes[index].ok = true;
+            fingerprint_outcomes[index].fingerprint = fingerprint.value().fingerprint;
+        }
+    };
+    if (workers > 1 && directory_roots.size() > 1) {
+        WorkerPool pool(workers);
+        pool.run(directory_roots.size(), fingerprint_root);
+    } else {
+        for (size_t i = 0; i < directory_roots.size(); ++i) fingerprint_root(i);
+    }
     std::vector<std::pair<std::filesystem::path, std::string>> fingerprinted;
-    for (const auto& root : directory_roots) {
-        auto fingerprint = fingerprinter.fingerprint_tree(root);
-        if (!fingerprint.ok() || !fingerprint.value().complete) {
-            result.warnings.push_back("Tree comparison skipped for " + path_to_utf8(root) +
+    for (size_t i = 0; i < directory_roots.size(); ++i) {
+        if (!fingerprint_outcomes[i].ok) {
+            result.warnings.push_back("Tree comparison skipped for " +
+                                      path_to_utf8(directory_roots[i]) +
                                       ": the tree could not be read completely");
             continue;
         }
-        fingerprinted.emplace_back(root, fingerprint.value().fingerprint);
+        fingerprinted.emplace_back(directory_roots[i], fingerprint_outcomes[i].fingerprint);
     }
     for (size_t i = 0; i < fingerprinted.size(); ++i) {
         for (size_t j = i + 1; j < fingerprinted.size(); ++j) {

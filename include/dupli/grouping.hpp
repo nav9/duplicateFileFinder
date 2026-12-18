@@ -49,7 +49,8 @@ public:
     /// groups, unique files and unreadable files. Never classifies a failed read
     /// as unique. `progress` is called with each file path about to be hashed.
     GroupingResult group(const std::vector<ScannedEntry>& files, size_t buffer_size = 64 * 1024,
-                         const std::function<void(const std::filesystem::path&)>& progress = {});
+                         const std::function<void(const std::filesystem::path&)>& progress = {},
+                         size_t worker_threads = 1);
 
     /// Legacy view used by earlier tests: only the duplicate groups.
     struct Group {

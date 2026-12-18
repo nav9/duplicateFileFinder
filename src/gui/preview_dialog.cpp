@@ -1,6 +1,7 @@
 #include "dupli/gui/preview_dialog.hpp"
 
 #include "dupli/gui/file_dialog_helper.hpp"
+#include "dupli/gui/image_io.hpp"
 #include "dupli/gui/settings.hpp"
 #include "dupli/gui/theme.hpp"
 #include "dupli/gui/wx_utils.hpp"
@@ -17,6 +18,9 @@
 #include <wx/statline.h>
 #include <wx/utils.h>
 
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+
 #ifdef __WINDOWS__
 #include <windows.h>
 #else
@@ -24,7 +28,7 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -104,23 +108,9 @@ std::string read_prefix(const std::filesystem::path& path, size_t limit) {
 
 wxImage load_image(const std::filesystem::path& path, int maxWidth, int maxHeight) {
     wxImage image;
-    // Thumbnails are built for every duplicate, including text and other
-    // non-image files. A failed decode is expected and must not pop a modal
-    // error dialog (which would block the details window).
-    wxLogNull silence_decoding_errors;
-    if (!image.LoadFile(wxFromPath(path))) return wxImage();
-    if (!image.IsOk()) return wxImage();
-    const int width = image.GetWidth();
-    const int height = image.GetHeight();
-    if (width <= 0 || height <= 0) return image;
-    const double scale = std::min({1.0, static_cast<double>(maxWidth) / width,
-                                   static_cast<double>(maxHeight) / height});
-    if (scale < 1.0) {
-        image = image.Scale(std::max(1, static_cast<int>(width * scale)),
-                            std::max(1, static_cast<int>(height * scale)),
-                            wxIMAGE_QUALITY_HIGH);
-    }
-    return image;
+    // OpenCV decodes all formats we support, including WebP, from memory.
+    if (!decode_image(path, image) || !image.IsOk()) return wxImage();
+    return scale_image_to_fit(image, maxWidth, maxHeight);
 }
 
 wxString format_media_time(double seconds) {
@@ -130,28 +120,16 @@ wxString format_media_time(double seconds) {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal dynamic libmpv C API.
+// Minimal dynamic libmpv C API (audio playback only).
 //
-// The program does not link libmpv at build time: some target machines do not
-// have the development package, and missing media support must not stop the
-// rest of the application from starting. The constants below are the public
-// libmpv ABI values used by the software renderer.
+// OpenCV decodes video frames and has no audio output API, so audio preview
+// uses libmpv when available. The program does not link libmpv at build time:
+// some target machines do not have the development package, and missing audio
+// support must not stop the rest of the application from starting.
 // ---------------------------------------------------------------------------
 
 constexpr int MPV_FORMAT_FLAG = 3;
-constexpr int MPV_FORMAT_INT64 = 4;
 constexpr int MPV_FORMAT_DOUBLE = 5;
-constexpr int MPV_RENDER_PARAM_INVALID = 0;
-constexpr int MPV_RENDER_PARAM_API_TYPE = 1;
-constexpr int MPV_RENDER_PARAM_SW_SIZE = 17;
-constexpr int MPV_RENDER_PARAM_SW_FORMAT = 18;
-constexpr int MPV_RENDER_PARAM_SW_STRIDE = 19;
-constexpr int MPV_RENDER_PARAM_SW_POINTER = 20;
-
-struct mpv_render_param {
-    int type;
-    void* data;
-};
 
 using mpv_create_t = void* (*)();
 using mpv_initialize_t = int (*)(void*);
@@ -161,11 +139,6 @@ using mpv_set_property_t = int (*)(void*, const char*, int, void*);
 using mpv_get_property_t = int (*)(void*, const char*, int, void*);
 using mpv_command_t = int (*)(void*, const char**);
 using mpv_terminate_destroy_t = void (*)(void*);
-using mpv_render_context_create_t = int (*)(void**, void*, mpv_render_param*);
-using mpv_render_context_free_t = void (*)(void*);
-using mpv_render_context_set_update_callback_t = void (*)(void*, void (*)(void*), void*);
-using mpv_render_context_update_t = uint64_t (*)(void*);
-using mpv_render_context_render_t = int (*)(void*, mpv_render_param*);
 
 struct MpvApi {
     void* library = nullptr;
@@ -177,11 +150,6 @@ struct MpvApi {
     mpv_get_property_t get_property = nullptr;
     mpv_command_t command = nullptr;
     mpv_terminate_destroy_t terminate_destroy = nullptr;
-    mpv_render_context_create_t render_create = nullptr;
-    mpv_render_context_free_t render_free = nullptr;
-    mpv_render_context_set_update_callback_t render_set_callback = nullptr;
-    mpv_render_context_update_t render_update = nullptr;
-    mpv_render_context_render_t render = nullptr;
     bool ok = false;
 
     MpvApi() {
@@ -218,17 +186,8 @@ struct MpvApi {
         command = reinterpret_cast<mpv_command_t>(resolve("mpv_command"));
         terminate_destroy =
             reinterpret_cast<mpv_terminate_destroy_t>(resolve("mpv_terminate_destroy"));
-        render_create =
-            reinterpret_cast<mpv_render_context_create_t>(resolve("mpv_render_context_create"));
-        render_free = reinterpret_cast<mpv_render_context_free_t>(resolve("mpv_render_context_free"));
-        render_set_callback = reinterpret_cast<mpv_render_context_set_update_callback_t>(
-            resolve("mpv_render_context_set_update_callback"));
-        render_update =
-            reinterpret_cast<mpv_render_context_update_t>(resolve("mpv_render_context_update"));
-        render = reinterpret_cast<mpv_render_context_render_t>(resolve("mpv_render_context_render"));
         ok = create && initialize && set_option_string && set_property_string && set_property &&
-             get_property && command && terminate_destroy && render_create && render_free &&
-             render_set_callback && render_update && render;
+             get_property && command && terminate_destroy;
     }
 
     ~MpvApi() {
@@ -258,48 +217,27 @@ MpvApi& mpv_api() {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// MpvPlayer
+// MpvAudioPlayer
 // ---------------------------------------------------------------------------
 
-struct MpvPlayer::Impl {
+struct MpvAudioPlayer::Impl {
     void* handle = nullptr;
-    void* render = nullptr;
-    std::atomic<bool> frameReady{false};
-    bool video = false;
-    bool loaded = false;
-    int renderWidth = 0;
-    int renderHeight = 0;
-    std::vector<uint8_t> buffer;
-
-    static void update_callback(void* data) {
-        // Called on an mpv thread. Only set an atomic flag; all libmpv calls and
-        // all widget work stay on the UI thread.
-        static_cast<Impl*>(data)->frameReady.store(true);
-    }
 
     void destroy() {
         MpvApi& api = mpv_api();
-        if (render && api.render_free) api.render_free(render);
-        render = nullptr;
         if (handle && api.terminate_destroy) api.terminate_destroy(handle);
         handle = nullptr;
-        loaded = false;
-        video = false;
-        frameReady.store(false);
-        renderWidth = 0;
-        renderHeight = 0;
-        buffer.clear();
     }
 
     ~Impl() { destroy(); }
 };
 
-MpvPlayer::MpvPlayer() : m_impl(std::make_unique<Impl>()) {}
-MpvPlayer::~MpvPlayer() { close(); }
+MpvAudioPlayer::MpvAudioPlayer() : m_impl(std::make_unique<Impl>()) {}
+MpvAudioPlayer::~MpvAudioPlayer() { close(); }
 
-bool MpvPlayer::available() const { return mpv_api().ok; }
+bool MpvAudioPlayer::available() const { return mpv_api().ok; }
 
-bool MpvPlayer::load(const std::filesystem::path& path, bool video) {
+bool MpvAudioPlayer::load(const std::filesystem::path& path) {
     close();
     MpvApi& api = mpv_api();
     if (!api.ok || path.empty()) return false;
@@ -312,35 +250,17 @@ bool MpvPlayer::load(const std::filesystem::path& path, bool video) {
     };
     set_option("terminal", "no");
     set_option("msg-level", "all=warn");
-    set_option("vo", "libmpv");
-    set_option("hwdec", "no");
     set_option("pause", "yes");
     set_option("keep-open", "yes");
     set_option("idle", "yes");
     set_option("force-window", "no");
-    set_option("osc", "no");
-    set_option("osd-level", "0");
-    set_option("input-default-bindings", "no");
-    set_option("input-vo-keyboard", "no");
     set_option("audio-display", "no");
-    set_option("sub-auto", "no");
-    set_option("sid", "no");
-    if (!video) set_option("vid", "no");
+    set_option("vid", "no");
     set_option("volume", "80");
 
     if (api.initialize(impl.handle) < 0) {
         impl.destroy();
         return false;
-    }
-    if (video) {
-        char api_type[] = "sw";
-        mpv_render_param params[] = {{MPV_RENDER_PARAM_API_TYPE, api_type},
-                                     {MPV_RENDER_PARAM_INVALID, nullptr}};
-        if (api.render_create(&impl.render, impl.handle, params) < 0 || !impl.render) {
-            impl.destroy();
-            return false;
-        }
-        api.render_set_callback(impl.render, &Impl::update_callback, &impl);
     }
 
     const std::string utf8_path = path_to_utf8(path);
@@ -349,21 +269,19 @@ bool MpvPlayer::load(const std::filesystem::path& path, bool video) {
         impl.destroy();
         return false;
     }
-    impl.video = video;
-    impl.loaded = true;
     return true;
 }
 
-void MpvPlayer::close() { m_impl->destroy(); }
+void MpvAudioPlayer::close() { m_impl->destroy(); }
 
-void MpvPlayer::set_paused(bool paused) {
+void MpvAudioPlayer::set_paused(bool paused) {
     MpvApi& api = mpv_api();
     Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.set_property_string) return;
     (void)api.set_property_string(impl.handle, "pause", paused ? "yes" : "no");
 }
 
-bool MpvPlayer::paused() const {
+bool MpvAudioPlayer::paused() const {
     MpvApi& api = mpv_api();
     const Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.get_property) return true;
@@ -372,9 +290,9 @@ bool MpvPlayer::paused() const {
     return flag != 0;
 }
 
-void MpvPlayer::toggle_pause() { set_paused(!paused()); }
+void MpvAudioPlayer::toggle_pause() { set_paused(!paused()); }
 
-void MpvPlayer::set_volume(int volume) {
+void MpvAudioPlayer::set_volume(int volume) {
     MpvApi& api = mpv_api();
     Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.set_property) return;
@@ -382,7 +300,7 @@ void MpvPlayer::set_volume(int volume) {
     (void)api.set_property(impl.handle, "volume", MPV_FORMAT_DOUBLE, &value);
 }
 
-int MpvPlayer::volume() const {
+int MpvAudioPlayer::volume() const {
     MpvApi& api = mpv_api();
     const Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.get_property) return 80;
@@ -391,7 +309,7 @@ int MpvPlayer::volume() const {
     return static_cast<int>(std::lround(value));
 }
 
-void MpvPlayer::seek_absolute(double seconds) {
+void MpvAudioPlayer::seek_absolute(double seconds) {
     MpvApi& api = mpv_api();
     Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.command) return;
@@ -402,7 +320,7 @@ void MpvPlayer::seek_absolute(double seconds) {
     (void)api.command(impl.handle, command);
 }
 
-double MpvPlayer::duration() const {
+double MpvAudioPlayer::duration() const {
     MpvApi& api = mpv_api();
     const Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.get_property) return 0.0;
@@ -412,7 +330,7 @@ double MpvPlayer::duration() const {
     return value;
 }
 
-double MpvPlayer::time_pos() const {
+double MpvAudioPlayer::time_pos() const {
     MpvApi& api = mpv_api();
     const Impl& impl = *m_impl;
     if (!api.ok || !impl.handle || !api.get_property) return 0.0;
@@ -422,84 +340,192 @@ double MpvPlayer::time_pos() const {
     return value;
 }
 
-bool MpvPlayer::render_frame(std::vector<uint8_t>& rgb, int& width, int& height) {
-    MpvApi& api = mpv_api();
+// ---------------------------------------------------------------------------
+// OpenCvVideoPlayer
+// ---------------------------------------------------------------------------
+
+struct OpenCvVideoPlayer::Impl {
+    cv::VideoCapture capture;
+    cv::Mat frameRgb;
+    bool loaded = false;
+    bool paused = true;
+    bool frameFresh = false;
+    double fps = 25.0;
+    double duration = 0.0;
+    double position = 0.0;
+    double playStartPosition = 0.0;
+    std::chrono::steady_clock::time_point playStarted;
+    long long nextFrameIndex = 1;
+
+    void destroy() {
+        if (capture.isOpened()) capture.release();
+        frameRgb.release();
+        loaded = false;
+        paused = true;
+        frameFresh = false;
+        fps = 25.0;
+        duration = 0.0;
+        position = 0.0;
+        playStartPosition = 0.0;
+        nextFrameIndex = 1;
+    }
+
+    double current_position(std::chrono::steady_clock::time_point now) const {
+        if (paused) return position;
+        const double elapsed = std::chrono::duration<double>(now - playStarted).count();
+        const double current = playStartPosition + std::max(0.0, elapsed);
+        if (duration > 0.0) return std::clamp(current, 0.0, duration);
+        return std::max(0.0, current);
+    }
+
+    bool read_frame() {
+        if (!capture.isOpened()) return false;
+        cv::Mat bgr;
+        if (!capture.read(bgr) || bgr.empty()) return false;
+        cv::Mat rgb;
+        if (bgr.channels() == 1) {
+            cv::cvtColor(bgr, rgb, cv::COLOR_GRAY2RGB);
+        } else if (bgr.channels() == 4) {
+            cv::cvtColor(bgr, rgb, cv::COLOR_BGRA2RGB);
+        } else {
+            cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+        }
+        if (rgb.empty()) return false;
+        const int longest = std::max(rgb.cols, rgb.rows);
+        if (longest > kMaxVideoDimension) {
+            const double factor = static_cast<double>(kMaxVideoDimension) / longest;
+            cv::Mat resized;
+            cv::resize(rgb, resized,
+                       cv::Size(std::max(1, static_cast<int>(std::lround(rgb.cols * factor))),
+                                std::max(1, static_cast<int>(std::lround(rgb.rows * factor)))),
+                       0, 0, cv::INTER_AREA);
+            rgb = resized;
+        }
+        frameRgb = rgb;
+        frameFresh = true;
+        return true;
+    }
+};
+
+OpenCvVideoPlayer::OpenCvVideoPlayer() : m_impl(std::make_unique<Impl>()) {}
+OpenCvVideoPlayer::~OpenCvVideoPlayer() { close(); }
+
+bool OpenCvVideoPlayer::available() const { return m_impl->loaded; }
+
+void OpenCvVideoPlayer::close() { m_impl->destroy(); }
+
+bool OpenCvVideoPlayer::load(const std::filesystem::path& path) {
+    close();
+    if (path.empty()) return false;
     Impl& impl = *m_impl;
-    if (!api.ok || !impl.handle || !impl.render || !impl.video) return false;
-
-    // Calling render before mpv_render_context_update() reports a frame can
-    // crash inside mpv's scaler, so wait for MPV_RENDER_UPDATE_FRAME.
-    const uint64_t flags = api.render_update(impl.render);
-    if ((flags & 1u) == 0) return false;
-
-    int64_t display_width = 0;
-    int64_t display_height = 0;
-    if (api.get_property(impl.handle, "dwidth", MPV_FORMAT_INT64, &display_width) < 0 ||
-        display_width <= 0) {
-        display_width = 0;
+    const std::string utf8_path = path_to_utf8(path);
+    if (!impl.capture.open(utf8_path) || !impl.capture.isOpened()) {
+        impl.destroy();
+        return false;
     }
-    if (api.get_property(impl.handle, "dheight", MPV_FORMAT_INT64, &display_height) < 0 ||
-        display_height <= 0) {
-        display_height = 0;
+    const double fps = impl.capture.get(cv::CAP_PROP_FPS);
+    impl.fps = (std::isfinite(fps) && fps > 0.0 && fps <= 1000.0) ? fps : 25.0;
+    const double frame_count = impl.capture.get(cv::CAP_PROP_FRAME_COUNT);
+    impl.duration = (std::isfinite(frame_count) && frame_count > 0.0)
+                        ? frame_count / impl.fps
+                        : 0.0;
+    if (!impl.read_frame()) {
+        impl.destroy();
+        return false;
     }
-    if (display_width <= 0 || display_height <= 0) {
-        display_width = 640;
-        display_height = 360;
-    }
-    const int longest = static_cast<int>(std::max(display_width, display_height));
-    if (longest > kMaxVideoDimension) {
-        const double factor = static_cast<double>(kMaxVideoDimension) / longest;
-        display_width = std::max<int64_t>(1, static_cast<int64_t>(display_width * factor));
-        display_height = std::max<int64_t>(1, static_cast<int64_t>(display_height * factor));
-    }
-    const int target_width = static_cast<int>(display_width);
-    const int target_height = static_cast<int>(display_height);
-    if (target_width <= 0 || target_height <= 0) return false;
+    impl.loaded = true;
+    impl.paused = true;
+    impl.frameFresh = true;
+    impl.position = 0.0;
+    impl.playStartPosition = 0.0;
+    impl.nextFrameIndex = 1;
+    return true;
+}
 
-    // Round the stride to 64 bytes as mpv recommends, and leave room for the
-    // padding after the last line so the scaler may write it safely.
-    const size_t stride = (static_cast<size_t>(target_width) * 4u + 63u) & ~size_t(63u);
-    const size_t buffer_size = stride * static_cast<size_t>(target_height);
-    if (impl.renderWidth != target_width || impl.renderHeight != target_height ||
-        impl.buffer.size() < buffer_size) {
-        impl.renderWidth = target_width;
-        impl.renderHeight = target_height;
-        // AVX-based scalers prefer 64-byte alignment; over-allocating and
-        // aligning the start pointer keeps the pixel buffer aligned on every
-        // allocator without platform-specific allocation calls.
-        impl.buffer.assign(buffer_size + 64u, 0);
+void OpenCvVideoPlayer::set_paused(bool paused) {
+    Impl& impl = *m_impl;
+    if (!impl.loaded) return;
+    if (paused) {
+        if (!impl.paused) {
+            impl.position = impl.current_position(std::chrono::steady_clock::now());
+            impl.paused = true;
+        }
+        return;
     }
-    uintptr_t raw = reinterpret_cast<uintptr_t>(impl.buffer.data());
-    uintptr_t aligned = (raw + 63u) & ~uintptr_t(63u);
-    void* pointer = reinterpret_cast<void*>(aligned);
+    if (!impl.paused) return;
+    if (impl.duration > 0.0 && impl.position >= impl.duration - 0.001) {
+        impl.capture.set(cv::CAP_PROP_POS_MSEC, 0.0);
+        impl.position = 0.0;
+        impl.nextFrameIndex = 1;
+        impl.read_frame();
+    }
+    impl.playStartPosition = impl.position;
+    impl.playStarted = std::chrono::steady_clock::now();
+    impl.paused = false;
+}
 
-    int sw_size[2] = {target_width, target_height};
-    char sw_format[] = "rgb0";
-    mpv_render_param params[] = {{MPV_RENDER_PARAM_SW_SIZE, sw_size},
-                                 {MPV_RENDER_PARAM_SW_FORMAT, sw_format},
-                                 {MPV_RENDER_PARAM_SW_STRIDE, const_cast<size_t*>(&stride)},
-                                 // SW_POINTER takes the framebuffer pointer itself, not
-                                 // the address of the local pointer variable.
-                                 {MPV_RENDER_PARAM_SW_POINTER, pointer},
-                                 {MPV_RENDER_PARAM_INVALID, nullptr}};
-    if (api.render(impl.render, params) < 0) return false;
+bool OpenCvVideoPlayer::paused() const { return !m_impl->loaded || m_impl->paused; }
 
-    rgb.resize(static_cast<size_t>(target_width) * static_cast<size_t>(target_height) * 3u);
-    const uint8_t* base = static_cast<const uint8_t*>(pointer);
-    for (int y = 0; y < target_height; ++y) {
-        const uint8_t* source_row = base + stride * static_cast<size_t>(y);
-        for (int x = 0; x < target_width; ++x) {
-            const size_t destination =
-                (static_cast<size_t>(y) * static_cast<size_t>(target_width) +
-                 static_cast<size_t>(x)) *
-                3u;
-            rgb[destination] = source_row[x * 4];
-            rgb[destination + 1u] = source_row[x * 4 + 1u];
-            rgb[destination + 2u] = source_row[x * 4 + 2u];
+void OpenCvVideoPlayer::toggle_pause() { set_paused(!paused()); }
+
+double OpenCvVideoPlayer::duration() const { return m_impl->duration; }
+
+double OpenCvVideoPlayer::time_pos() const {
+    const Impl& impl = *m_impl;
+    if (!impl.loaded) return 0.0;
+    const double current = impl.current_position(std::chrono::steady_clock::now());
+    if (impl.duration > 0.0) return std::clamp(current, 0.0, impl.duration);
+    return std::max(0.0, current);
+}
+
+void OpenCvVideoPlayer::seek_absolute(double seconds) {
+    Impl& impl = *m_impl;
+    if (!impl.loaded) return;
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    if (impl.duration > 0.0) seconds = std::min(seconds, impl.duration);
+    impl.capture.set(cv::CAP_PROP_POS_MSEC, seconds * 1000.0);
+    if (!impl.read_frame()) {
+        impl.paused = true;
+        return;
+    }
+    impl.position = seconds;
+    impl.playStartPosition = seconds;
+    impl.nextFrameIndex = static_cast<long long>(std::llround(seconds * impl.fps)) + 1;
+    if (!impl.paused) impl.playStarted = std::chrono::steady_clock::now();
+}
+
+bool OpenCvVideoPlayer::render_frame(std::vector<uint8_t>& rgb, int& width, int& height) {
+    Impl& impl = *m_impl;
+    if (!impl.loaded || impl.frameRgb.empty()) return false;
+    if (!impl.paused) {
+        const double target = impl.current_position(std::chrono::steady_clock::now());
+        const long long totalFrames =
+            impl.duration > 0.0
+                ? static_cast<long long>(std::llround(impl.duration * impl.fps))
+                : std::numeric_limits<long long>::max();
+        // Decode frames whose timestamps are due now. If the UI timer was late,
+        // this catches up and drops intermediate frames without changing speed.
+        while (impl.nextFrameIndex <= totalFrames &&
+               static_cast<double>(impl.nextFrameIndex) / impl.fps <= target + 0.5 / impl.fps) {
+            if (!impl.read_frame()) {
+                impl.position = impl.duration > 0.0
+                                    ? impl.duration
+                                    : static_cast<double>(impl.nextFrameIndex) / impl.fps;
+                impl.playStartPosition = impl.position;
+                impl.paused = true;
+                break;
+            }
+            ++impl.nextFrameIndex;
         }
     }
-    width = target_width;
-    height = target_height;
+    if (!impl.frameFresh) return false;
+    const cv::Mat& frame = impl.frameRgb;
+    if (frame.empty() || frame.channels() != 3 || !frame.isContinuous()) return false;
+    rgb.resize(static_cast<size_t>(frame.rows) * static_cast<size_t>(frame.cols) * 3u);
+    std::memcpy(rgb.data(), frame.data, rgb.size());
+    width = frame.cols;
+    height = frame.rows;
+    impl.frameFresh = false;
     return true;
 }
 
@@ -518,20 +544,23 @@ FilePreviewPanel::FilePreviewPanel(wxWindow* parent)
         set_original_size(!m_originalSizeMode);
     });
     m_playPause->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        if (m_player && m_player->available()) {
-            m_player->toggle_pause();
+        if (media_ready()) {
+            toggle_media_pause();
             update_media_controls();
         }
     });
     m_seek->Bind(wxEVT_SLIDER, [this](wxCommandEvent&) {
-        if (m_updatingControls || !m_player || !m_player->available()) return;
-        const double duration = m_player->duration();
+        if (m_updatingControls || !media_ready()) return;
+        const double duration = media_duration();
         if (duration <= 0.0) return;
-        m_player->seek_absolute(static_cast<double>(m_seek->GetValue()) / 1000.0 * duration);
+        seek_media(static_cast<double>(m_seek->GetValue()) / 1000.0 * duration);
     });
     m_volume->Bind(wxEVT_SLIDER, [this](wxCommandEvent&) {
-        if (m_updatingControls || !m_player || !m_player->available()) return;
-        m_player->set_volume(m_volume->GetValue());
+        if (m_updatingControls || m_mediaIsVideo || !m_audioPlayer ||
+            !m_audioPlayer->available()) {
+            return;
+        }
+        m_audioPlayer->set_volume(m_volume->GetValue());
     });
     m_external->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { open_external(); });
     m_chooseApp->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { choose_application(); });
@@ -540,7 +569,8 @@ FilePreviewPanel::FilePreviewPanel(wxWindow* parent)
 
 FilePreviewPanel::~FilePreviewPanel() {
     stop();
-    m_player.reset();
+    m_videoPlayer.reset();
+    m_audioPlayer.reset();
 }
 
 void FilePreviewPanel::create_controls() {
@@ -700,7 +730,8 @@ void FilePreviewPanel::create_controls() {
 
 void FilePreviewPanel::stop() {
     m_mediaTimer.Stop();
-    if (m_player) m_player->close();
+    if (m_videoPlayer) m_videoPlayer->close();
+    if (m_audioPlayer) m_audioPlayer->close();
     m_isMedia = false;
     m_mediaIsVideo = false;
     m_hasVideoFrame = false;
@@ -767,8 +798,7 @@ void FilePreviewPanel::show_file(const std::filesystem::path& path) {
 
 void FilePreviewPanel::show_image(const std::filesystem::path& path) {
     wxImage image;
-    wxLogNull silence_decoding_errors;
-    if (image.LoadFile(wxFromPath(path)) && image.IsOk()) {
+    if (decode_image(path, image) && image.IsOk()) {
         m_fullImage = image;
         m_hasImage = true;
         m_originalSizeMode = false;
@@ -809,15 +839,27 @@ void FilePreviewPanel::show_text(const std::filesystem::path& path) {
 void FilePreviewPanel::show_media(const std::filesystem::path& path) {
     m_isMedia = true;
     m_mediaIsVideo = is_video_extension(extension_of(path));
-    if (!m_player) m_player = std::make_unique<MpvPlayer>();
     m_mediaTimer.Stop();
 
-    if (!m_player->load(path, m_mediaIsVideo)) {
-        m_isMedia = false;
-        show_message("Audio and video preview inside the window needs the libmpv library. "
-                     "Install libmpv, or use the buttons below to open this file with another "
-                     "application.");
-        return;
+    if (m_mediaIsVideo) {
+        if (m_audioPlayer) m_audioPlayer->close();
+        if (!m_videoPlayer) m_videoPlayer = std::make_unique<OpenCvVideoPlayer>();
+        if (!m_videoPlayer->load(path)) {
+            m_isMedia = false;
+            show_message("This video could not be opened with OpenCV. Use the buttons below "
+                         "to open this file with another application.");
+            return;
+        }
+    } else {
+        if (m_videoPlayer) m_videoPlayer->close();
+        if (!m_audioPlayer) m_audioPlayer = std::make_unique<MpvAudioPlayer>();
+        if (!m_audioPlayer->load(path)) {
+            m_isMedia = false;
+            show_message("Audio preview inside the window needs the libmpv library. Install "
+                         "libmpv, or use the buttons below to open this file with another "
+                         "application.");
+            return;
+        }
     }
 
     m_topRow->Show(m_mediaIsVideo);
@@ -851,9 +893,13 @@ void FilePreviewPanel::show_media(const std::filesystem::path& path) {
     m_volume->SetValue(volume);
     m_time->SetLabel("--:-- / --:--");
     m_updatingControls = false;
-    m_player->set_paused(true);
-    m_player->set_volume(volume);
-    m_mediaTimer.Start(60);
+    if (m_mediaIsVideo) {
+        m_videoPlayer->set_paused(true);
+    } else {
+        m_audioPlayer->set_paused(true);
+        m_audioPlayer->set_volume(volume);
+    }
+    m_mediaTimer.Start(m_mediaIsVideo ? 20 : 60);
     update_external_controls();
     Layout();
 }
@@ -894,7 +940,7 @@ void FilePreviewPanel::refresh_image() {
     if (targetWidth == fullWidth && targetHeight == fullHeight) {
         shown = m_fullImage;
     } else {
-        shown = m_fullImage.Scale(targetWidth, targetHeight, wxIMAGE_QUALITY_HIGH);
+        shown = scale_image(m_fullImage, targetWidth, targetHeight);
     }
     if (!shown.IsOk()) return;
     m_image->SetBitmap(wxBitmap(shown));
@@ -921,60 +967,80 @@ void FilePreviewPanel::refresh_video_display() {
         targetWidth = std::max(1, static_cast<int>(std::lround(m_videoWidth * scale)));
         targetHeight = std::max(1, static_cast<int>(std::lround(m_videoHeight * scale)));
     }
-    const wxBitmap currentBitmap = m_videoFrame->GetBitmap();
-    if (currentBitmap.IsOk() && m_videoFrame->IsShown()) {
-        const wxSize current = currentBitmap.GetSize();
-        if (current.x == targetWidth && current.y == targetHeight) return;
-    }
-
     wxImage image(m_videoWidth, m_videoHeight);
     if (!image.IsOk()) return;
     std::memcpy(image.GetData(), m_videoRgb.data(),
                 static_cast<size_t>(m_videoWidth) * static_cast<size_t>(m_videoHeight) * 3u);
     if (targetWidth != m_videoWidth || targetHeight != m_videoHeight) {
-        image = image.Scale(targetWidth, targetHeight, wxIMAGE_QUALITY_NORMAL);
+        image = scale_image(image, targetWidth, targetHeight);
     }
     if (!image.IsOk()) return;
     m_videoFrame->SetBitmap(wxBitmap(image));
     m_videoFrame->Show();
+    m_videoFrame->Refresh();
     m_videoHost->Layout();
     m_videoHost->FitInside();
     m_videoHost->Refresh();
 }
 
-void FilePreviewPanel::update_media_controls() {
-    if (!m_mediaBar || !m_player) return;
-    const bool ready = m_player->available();
-    m_playPause->Enable(ready);
-    m_volume->Enable(ready);
-    const double duration = ready ? m_player->duration() : 0.0;
-    m_seek->Enable(ready && duration > 0.0);
-    m_playPause->SetLabel(ready && !m_player->paused() ? "Pause" : "Play");
+bool FilePreviewPanel::media_ready() const {
+    if (m_mediaIsVideo) return m_videoPlayer && m_videoPlayer->available();
+    return m_audioPlayer && m_audioPlayer->available();
 }
 
-void FilePreviewPanel::on_media_timer(wxTimerEvent&) {
-    if (!m_isMedia || !m_player) return;
-    if (m_mediaIsVideo) {
-        std::vector<uint8_t> rgb;
-        int width = 0;
-        int height = 0;
-        if (m_player->render_frame(rgb, width, height) && width > 0 && height > 0) {
-            m_videoRgb = std::move(rgb);
-            m_videoWidth = width;
-            m_videoHeight = height;
-            m_hasVideoFrame = true;
-            refresh_video_display();
-        }
-    }
-    update_media_controls();
+bool FilePreviewPanel::media_paused() const {
+    if (m_mediaIsVideo) return !m_videoPlayer || m_videoPlayer->paused();
+    return !m_audioPlayer || m_audioPlayer->paused();
+}
 
-    const double duration = m_player->duration();
-    const double position = m_player->time_pos();
+double FilePreviewPanel::media_duration() const {
+    if (m_mediaIsVideo) return m_videoPlayer ? m_videoPlayer->duration() : 0.0;
+    return m_audioPlayer ? m_audioPlayer->duration() : 0.0;
+}
+
+double FilePreviewPanel::media_position() const {
+    if (m_mediaIsVideo) return m_videoPlayer ? m_videoPlayer->time_pos() : 0.0;
+    return m_audioPlayer ? m_audioPlayer->time_pos() : 0.0;
+}
+
+void FilePreviewPanel::toggle_media_pause() {
+    if (m_mediaIsVideo) {
+        if (m_videoPlayer) m_videoPlayer->toggle_pause();
+    } else if (m_audioPlayer) {
+        m_audioPlayer->toggle_pause();
+    }
+}
+
+void FilePreviewPanel::seek_media(double seconds) {
+    if (m_mediaIsVideo) {
+        if (m_videoPlayer) m_videoPlayer->seek_absolute(seconds);
+    } else if (m_audioPlayer) {
+        m_audioPlayer->seek_absolute(seconds);
+    }
+}
+
+void FilePreviewPanel::update_media_controls() {
+    if (!m_mediaBar) return;
+    const bool ready = media_ready();
+    m_playPause->Enable(ready);
+    // OpenCV decodes video frames but has no audio output; volume applies only
+    // to the optional libmpv audio player.
+    m_volume->Enable(ready && !m_mediaIsVideo);
+    m_volume->SetToolTip(m_mediaIsVideo
+                             ? "Video preview has no sound; open with another application for audio"
+                             : "Volume");
+    const double duration = ready ? media_duration() : 0.0;
+    m_seek->Enable(ready && duration > 0.0);
+    m_playPause->SetLabel(ready && !media_paused() ? "Pause" : "Play");
+}
+
+void FilePreviewPanel::update_media_time() {
+    const double duration = media_duration();
+    const double position = media_position();
     m_updatingControls = true;
     if (duration > 0.0) {
         const double clamped = std::clamp(position, 0.0, duration);
-        m_seek->SetValue(
-            static_cast<int>(std::lround(clamped / duration * 1000.0)));
+        m_seek->SetValue(static_cast<int>(std::lround(clamped / duration * 1000.0)));
         m_time->SetLabel(format_media_time(clamped) + " / " + format_media_time(duration));
     } else {
         m_seek->SetValue(0);
@@ -985,6 +1051,25 @@ void FilePreviewPanel::on_media_timer(wxTimerEvent&) {
         m_audioHost->Layout();
     }
     m_updatingControls = false;
+}
+
+void FilePreviewPanel::on_media_timer(wxTimerEvent&) {
+    if (!m_isMedia) return;
+    if (m_mediaIsVideo) {
+        std::vector<uint8_t> rgb;
+        int width = 0;
+        int height = 0;
+        if (m_videoPlayer && m_videoPlayer->render_frame(rgb, width, height) && width > 0 &&
+            height > 0) {
+            m_videoRgb = std::move(rgb);
+            m_videoWidth = width;
+            m_videoHeight = height;
+            m_hasVideoFrame = true;
+            refresh_video_display();
+        }
+    }
+    update_media_controls();
+    update_media_time();
 }
 
 void FilePreviewPanel::update_external_controls() {
@@ -1065,12 +1150,13 @@ void FilePreviewPanel::open_with_application() {
 
 DetailsDialog::DetailsDialog(wxWindow* parent, const wxString& title,
                              std::vector<PreviewEntry> entries, size_t initialCopy,
-                             bool duplicates, DedupeHandler onDedupe)
+                             bool duplicates, DedupeHandler onDedupe, IgnoreHandler onIgnore)
     : wxDialog(parent, wxID_ANY, title, wxDefaultPosition, wxDefaultSize,
                wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX),
       m_entries(std::move(entries)),
       m_duplicates(duplicates && m_entries.size() > 1),
-      m_onDedupe(std::move(onDedupe)) {
+      m_onDedupe(std::move(onDedupe)),
+      m_onIgnore(std::move(onIgnore)) {
     theme::apply_page(this);
     m_dedupeMarked.assign(m_entries.size(), true);
     if (m_entries.size() > 1) {
@@ -1126,7 +1212,12 @@ void DetailsDialog::build_duplicates(wxWindow* parent, wxSizer* outer) {
     dedupe->SetToolTip(
         "Apply the operation chosen in Options to the ticked duplicates, keeping the chosen copy");
     dedupe->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { on_dedupe(); });
-    topRow->Add(dedupe, 0, wxALIGN_CENTER_VERTICAL);
+    topRow->Add(dedupe, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+    auto* ignore = theme::secondary_button(parent, wxID_ANY, "Ignore these");
+    ignore->SetToolTip("Close this window and untick this image group in the results list");
+    ignore->SetName("Ignore these");
+    ignore->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { on_ignore(); });
+    topRow->Add(ignore, 0, wxALIGN_CENTER_VERTICAL);
     outer->Add(topRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 10);
 
     auto* splitter = new wxSplitterWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
@@ -1249,7 +1340,12 @@ void DetailsDialog::build_right(wxWindow* parent, wxSizer* sizer) {
     auto* slideshowButton = theme::secondary_button(parent, wxID_ANY, "Slideshow");
     auto* thumbnailButton = theme::secondary_button(parent, wxID_ANY, "Thumbnails");
     controlsRow->Add(m_copyKeep, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
-    controlsRow->Add(m_copyDedupe, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    controlsRow->Add(m_copyDedupe, 0, wxALIGN_CENTER_VERTICAL);
+    controlsRow->Add(theme::help_button(
+                         parent, "De-duplicate this copy",
+                         "When this box is ticked, this copy is included when you press "
+                         "De-duplicate. Untick it to keep this copy untouched."),
+                     0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
     controlsRow->AddStretchSpacer(1);
     controlsRow->Add(slideshowButton, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
     controlsRow->Add(thumbnailButton, 0, wxALIGN_CENTER_VERTICAL);
@@ -1262,15 +1358,15 @@ void DetailsDialog::build_right(wxWindow* parent, wxSizer* sizer) {
     slideshowSizer->Add(m_copyPreview, 1, wxEXPAND | wxALL, 4);
 
     auto* navigation = new wxBoxSizer(wxHORIZONTAL);
-    auto* previous = theme::icon_button(m_slideshowPanel, wxID_ANY, wxART_GO_BACK,
+    m_previousCopy = theme::icon_button(m_slideshowPanel, wxID_ANY, wxART_GO_BACK,
                                         "Previous duplicate");
-    auto* next = theme::icon_button(m_slideshowPanel, wxID_ANY, wxART_GO_FORWARD,
+    m_nextCopy = theme::icon_button(m_slideshowPanel, wxID_ANY, wxART_GO_FORWARD,
                                     "Next duplicate");
-    previous->SetName("Previous duplicate");
-    next->SetName("Next duplicate");
+    m_previousCopy->SetName("Previous duplicate");
+    m_nextCopy->SetName("Next duplicate");
     m_copyCounter = theme::hint(m_slideshowPanel);
-    navigation->Add(previous, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
-    navigation->Add(next, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    navigation->Add(m_previousCopy, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    navigation->Add(m_nextCopy, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
     navigation->Add(m_copyCounter, 1, wxALIGN_CENTER_VERTICAL);
     slideshowSizer->Add(navigation, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
     m_slideshowPanel->SetSizer(slideshowSizer);
@@ -1285,8 +1381,8 @@ void DetailsDialog::build_right(wxWindow* parent, wxSizer* sizer) {
     m_thumbnailPanel->Hide();
     sizer->Add(m_thumbnailPanel, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
-    previous->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { step_copy(-1); });
-    next->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { step_copy(1); });
+    m_previousCopy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { step_copy(-1); });
+    m_nextCopy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { step_copy(1); });
     slideshowButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_slideshow(); });
     thumbnailButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_thumbnails(); });
     m_copyKeep->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
@@ -1374,6 +1470,11 @@ void DetailsDialog::refresh_right() {
     if (m_copyCounter) {
         m_copyCounter->SetLabel(wxString::Format("Copy %zu of %zu", ordinal, copies.size()));
     }
+    // Arrows are useful only when the slideshow has more than one image.
+    const bool multipleCopies = copies.size() > 1;
+    if (m_previousCopy) m_previousCopy->Show(multipleCopies);
+    if (m_nextCopy) m_nextCopy->Show(multipleCopies);
+    if (m_slideshowPanel) m_slideshowPanel->Layout();
     for (size_t row = 0; row < m_thumbnailCards.size() && row < m_thumbnailEntries.size(); ++row) {
         const bool shown = m_thumbnailEntries[row] == m_viewIndex;
         m_thumbnailCards[row]->SetBackgroundColour(shown ? wxColour(76, 76, 86) : theme::kPanelBg);
@@ -1485,6 +1586,11 @@ void DetailsDialog::show_thumbnails() {
     m_thumbnailPanel->Show();
     m_thumbnailPanel->FitInside();
     if (m_rightSizer) m_rightSizer->Layout();
+}
+
+void DetailsDialog::on_ignore() {
+    if (m_onIgnore) m_onIgnore();
+    EndModal(wxID_CANCEL);
 }
 
 void DetailsDialog::on_dedupe() {

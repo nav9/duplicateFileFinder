@@ -1,13 +1,12 @@
+#include "dupli/gui/logger.hpp"
 #include "dupli/gui/mainframe.hpp"
 
 #include <wx/wx.h>
-#include <wx/image.h>
 
 // Application entry point.
 //
-// wxInitAllImageHandlers() registers the decoders/encoders the Resize Images tab
-// queries through its codec adapter; without it every image format would look
-// unsupported. It touches no user files.
+// Image decoding, resizing and video frame decoding are handled by OpenCV, so
+// wxWidgets image handlers are intentionally not registered.
 class DupliApp : public wxApp {
 public:
     bool OnInit() override {
@@ -16,7 +15,10 @@ public:
         // therefore to the installed icon.
         SetAppName("dupli_gui");
         SetAppDisplayName("Duplicate Manager");
-        wxInitAllImageHandlers();
+        // Instantiate the logger early so the default-enabled diagnostic log is
+        // created and written to disk as soon as the program starts.
+        dupli::gui::Logger::getInstance().log(dupli::gui::LogLevel::Info,
+                                              "Duplicate Manager started");
         auto* frame = new dupli::gui::DupliMainFrame("Duplicate Manager");
         frame->Show(true);
         return true;

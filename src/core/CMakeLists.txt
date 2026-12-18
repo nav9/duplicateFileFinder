@@ -3,6 +3,7 @@ add_library(dupli_core STATIC
     json.cpp
     scanner.cpp
     grouping.cpp
+    storage.cpp
     action_planner.cpp
     validator.cpp
     executor.cpp
@@ -26,5 +27,5 @@ target_include_directories(dupli_core PUBLIC
 )
 
 target_compile_features(dupli_core PUBLIC cxx_std_20)
-target_link_libraries(dupli_core PUBLIC blake3)
+target_link_libraries(dupli_core PUBLIC blake3 Threads::Threads)
 dupli_enable_warnings(dupli_core)

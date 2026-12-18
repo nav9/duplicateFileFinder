@@ -11,6 +11,7 @@
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
 #include <wx/statbox.h>
+#include <wx/wrapsizer.h>
 #include <wx/utils.h>
 
 #include <algorithm>
@@ -76,11 +77,9 @@ public:
 
         m_info = theme::hint(this);
         outer->Add(m_info, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 8);
-        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
-        buttons->AddStretchSpacer(1);
-        buttons->Add(new wxButton(this, wxID_CANCEL, "Close"), 0);
-        outer->Add(buttons, 0, wxEXPAND | wxALL, 8);
+        // No bottom Close button: the dialog title bar already closes it.
         SetSizer(outer);
+        SetEscapeId(wxID_CANCEL);
         theme::apply_dark_labels(this);
 
         m_level->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { refresh_view(); });
@@ -178,19 +177,26 @@ size_t SettingsTab::add_section(wxBoxSizer* outer, const wxString& title) {
     section.line = new wxStaticLine(this, wxID_ANY);
     section.sizer = new wxBoxSizer(wxVERTICAL);
 
-    outer->Add(section.heading, 0, wxLEFT | wxRIGHT | wxTOP, 14);
-    outer->Add(section.line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 10);
-    outer->Add(section.sizer, 0, wxEXPAND | wxLEFT, 24);
+    outer->Add(section.heading, 0, wxLEFT | wxRIGHT | wxTOP, 16);
+    outer->Add(section.line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 12);
+    outer->Add(section.sizer, 0, wxEXPAND | wxLEFT | wxRIGHT, 28);
 
     m_sections.push_back(std::move(section));
     return m_sections.size() - 1;
 }
 
-wxCheckBox* SettingsTab::add_check_row(size_t section, const wxString& label) {
+wxCheckBox* SettingsTab::add_check_row(size_t section, const wxString& label,
+                                       const wxString& help) {
     auto& target = m_sections[section];
     auto* row = new wxBoxSizer(wxHORIZONTAL);
     auto* check = new wxCheckBox(this, wxID_ANY, label);
-    row->Add(check, 1, wxALIGN_CENTER_VERTICAL);
+    row->Add(check, 0, wxALIGN_CENTER_VERTICAL);
+    if (!help.empty()) {
+        auto* helpButton = theme::help_button(this, label, help, wxSize(20, 20));
+        helpButton->SetName("Help: " + label);
+        row->Add(helpButton, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+    }
+    row->AddStretchSpacer(1);
     target.sizer->Add(row, 0, wxEXPAND | wxTOP | wxBOTTOM, 6);
     return check;
 }
@@ -212,8 +218,8 @@ wxWindow* SettingsTab::add_value_row(size_t section, const wxString& label,
 
 void SettingsTab::add_note(wxBoxSizer* outer, const wxString& text) {
     auto* note = theme::hint(this, text);
-    note->Wrap(900);
-    outer->Add(note, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 24);
+    m_wrappedNotes.push_back(note);
+    outer->Add(note, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 28);
 }
 
 void SettingsTab::create_controls() {
@@ -228,10 +234,23 @@ void SettingsTab::create_controls() {
     // --- General -----------------------------------------------------------
     const size_t general = add_section(outer, "General");
     m_confirmations = add_check_row(
-        general, "Ask for confirmation before applying a de-duplication plan");
+        general, "Ask for confirmation before applying a de-duplication plan",
+        "When ticked, the program asks you to confirm before it moves or copies any duplicate "
+        "files. You see how many files will change and where they go before anything happens.");
     add_note(outer, "The plan is always built and counted before anything changes. This extra "
                     "confirmation shows the action count, operation and destination so a plan is "
                     "never applied by a stray click.");
+
+    m_multithreading = add_check_row(
+        general, "Use multithreading when the storage medium supports it",
+        "When ticked (default), the program inspects each selected folder's storage medium. On an "
+        "SSD, NVMe, network share or RAM disk it uses several worker threads for folder traversal, "
+        "file hashing, tree fingerprinting and image perceptual hashing. On a spinning HDD or an "
+        "unidentifiable device it automatically uses one thread to avoid disk head thrashing. "
+        "Untick this box to always use a single thread.");
+    add_note(outer, "Multithreading is enabled by default and is chosen automatically per scan: "
+                    "parallel worker threads are used only where the storage medium benefits from "
+                    "them. Disabling this option forces sequential processing everywhere.");
 
     m_hashBuffer = static_cast<wxSpinCtrl*>(add_value_row(
         general, "Hash read buffer (bytes)",
@@ -248,7 +267,10 @@ void SettingsTab::create_controls() {
 
     // --- Application log ---------------------------------------------------
     const size_t logs = add_section(outer, "Application log");
-    m_loggingEnabled = add_check_row(logs, "Write a diagnostic application log");
+    m_loggingEnabled = add_check_row(    logs, "Write a diagnostic application log",
+        "When ticked, the program keeps a text log of what it did to help find problems. The "
+        "log is not needed for Undo and never contains your file contents or passwords. It is on "
+        "by default; untick it if you do not want the program to write it.");
     add_note(outer, "Logging is for troubleshooting only. It never replaces a workspace or its "
                     "undo journal, and turning it off does not affect undo.");
 
@@ -274,7 +296,7 @@ void SettingsTab::create_controls() {
     add_note(outer, "The log rotates when it reaches this size, so it cannot grow without bound.");
 
     m_logMaxFiles = static_cast<wxSpinCtrl*>(add_value_row(
-        logs, "Keep rotated files",
+        logs, "Retain these many rotated files",
         [this]() {
             return new wxSpinCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                   wxSize(kSpinWidth, -1), wxSP_ARROW_KEYS, 1, 50, 5);
@@ -318,20 +340,20 @@ void SettingsTab::create_controls() {
                     "inside the folders you scan unless you choose that.");
 
     // --- Actions -----------------------------------------------------------
-    auto* buttonRow = new wxBoxSizer(wxHORIZONTAL);
+    // A wrap sizer keeps all action buttons inside the visible width when the
+    // window is made smaller; they flow onto a second row instead of clipping.
+    auto* buttonRow = new wxWrapSizer(wxHORIZONTAL);
     auto* saveButton = theme::primary_button(this, wxID_SAVE, "Save settings");
     auto* resetButton = theme::secondary_button(this, wxID_ANY, "Reset to defaults");
     auto* openConfig = new wxButton(this, wxID_ANY, "Open settings folder");
     auto* openWorkspaces = new wxButton(this, wxID_ANY, "Open workspace folder");
     auto* openLog = new wxButton(this, wxID_ANY, "Open log folder");
-    // wxEXPAND makes every button fill the row's height, so the tallest native
-    // button defines one shared height instead of each keeping its own.
-    buttonRow->Add(saveButton, 0, wxEXPAND | wxRIGHT, 8);
-    buttonRow->Add(resetButton, 0, wxEXPAND | wxRIGHT, 16);
-    buttonRow->Add(openConfig, 0, wxEXPAND | wxRIGHT, 8);
-    buttonRow->Add(openWorkspaces, 0, wxEXPAND | wxRIGHT, 8);
-    buttonRow->Add(openLog, 0, wxEXPAND);
-    outer->Add(buttonRow, 0, wxALL, 14);
+    buttonRow->Add(saveButton, 0, wxRIGHT | wxBOTTOM, 8);
+    buttonRow->Add(resetButton, 0, wxRIGHT | wxBOTTOM, 16);
+    buttonRow->Add(openConfig, 0, wxRIGHT | wxBOTTOM, 8);
+    buttonRow->Add(openWorkspaces, 0, wxRIGHT | wxBOTTOM, 8);
+    buttonRow->Add(openLog, 0, wxRIGHT | wxBOTTOM, 8);
+    outer->Add(buttonRow, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 16);
 
     m_feedback = new wxStaticText(this, wxID_ANY, wxEmptyString);
     m_feedback->SetForegroundColour(theme::kMuted);
@@ -339,7 +361,19 @@ void SettingsTab::create_controls() {
 
     SetSizer(outer);
     theme::apply_dark_labels(this);
-    CallAfter([this] { FitInside(); });
+    theme::preserve_scroll_position(this);
+    Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+        event.Skip();
+        CallAfter([this] {
+            rewrap_for_width();
+            Layout();
+            FitInside();
+        });
+    });
+    CallAfter([this] {
+        rewrap_for_width();
+        FitInside();
+    });
 
     saveButton->Bind(wxEVT_BUTTON, &SettingsTab::on_save, this);
     resetButton->Bind(wxEVT_BUTTON, &SettingsTab::on_reset, this);
@@ -348,9 +382,20 @@ void SettingsTab::create_controls() {
     openLog->Bind(wxEVT_BUTTON, &SettingsTab::on_open_log, this);
 }
 
+void SettingsTab::rewrap_for_width() {
+    int width = GetClientSize().x;
+    if (width < 240) width = 760;
+    const int wrap = std::max(220, width - 72);
+    for (wxStaticText* note : m_wrappedNotes) {
+        if (note) note->Wrap(wrap);
+    }
+    if (m_paths) m_paths->Wrap(wrap);
+}
+
 void SettingsTab::load_controls() {
     Settings& settings = Settings::getInstance();
     m_confirmations->SetValue(settings.confirmations_enabled);
+    m_multithreading->SetValue(settings.multithreading_enabled);
     m_hashBuffer->SetValue(static_cast<int>(settings.hash_buffer_size));
 
     m_loggingEnabled->SetValue(settings.logging_enabled);
@@ -364,7 +409,7 @@ void SettingsTab::load_controls() {
                      "\nWorkspaces: " + wxFromPath(WorkspaceStore::directory()) +
                      "\nLog: " + wxFromPath(PlatformPaths::get_data_dir() / "app.log");
     m_paths->SetLabel(paths);
-    m_paths->Wrap(880);
+    rewrap_for_width();
 
     if (!settings.loadError().empty()) set_feedback(fromUtf8(settings.loadError()), true);
     Layout();
@@ -374,6 +419,7 @@ void SettingsTab::load_controls() {
 void SettingsTab::set_feedback(const wxString& text, bool error) {
     m_feedback->SetLabel(text);
     m_feedback->SetForegroundColour(error ? theme::kUnreadableRed : theme::kSuccess);
+    rewrap_for_width();
     Layout();
     FitInside();
 }
@@ -381,6 +427,7 @@ void SettingsTab::set_feedback(const wxString& text, bool error) {
 void SettingsTab::on_save(wxCommandEvent&) {
     Settings& settings = Settings::getInstance();
     settings.confirmations_enabled = m_confirmations->IsChecked();
+    settings.multithreading_enabled = m_multithreading->IsChecked();
     settings.hash_buffer_size = static_cast<size_t>(m_hashBuffer->GetValue());
     settings.logging_enabled = m_loggingEnabled->IsChecked();
     settings.log_level = toUtf8(m_logLevel->GetStringSelection());

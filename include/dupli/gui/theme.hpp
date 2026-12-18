@@ -4,6 +4,7 @@
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/colour.h>
+#include <wx/dcmemory.h>
 #include <wx/font.h>
 #include <wx/msgdlg.h>
 #include <wx/panel.h>
@@ -14,6 +15,7 @@
 #include <wx/stattext.h>
 #include <wx/window.h>
 
+#include <memory>
 #include <string>
 
 namespace dupli {
@@ -232,17 +234,104 @@ inline wxButton* icon_button(wxWindow* parent, wxWindowID id, const wxArtID& art
 /// so the page itself stays free of paragraphs of text.
 inline wxButton* help_button(wxWindow* parent, const wxString& title, const wxString& text,
                              const wxSize& size = wxSize(24, 24)) {
-    auto* button = new wxButton(parent, wxID_ANY, "?", wxDefaultPosition, size,
-                                wxBU_EXACTFIT | wxBORDER_NONE);
-    button->SetForegroundColour(kAccentSoft);
-    wxFont font = button->GetFont();
-    font.MakeBold();
-    button->SetFont(font);
+    // Draw the question mark into a tiny bitmap: GTK does not reliably paint a
+    // text caption inside a very small dark button, while button bitmaps render
+    // the same way as the other toolbar icons.
+    const int width = std::max(28, size.x);
+    const int height = std::max(26, size.y);
+    wxBitmap bitmap(18, 18, 24);
+    {
+        wxMemoryDC dc(bitmap);
+        dc.SetBackground(wxBrush(kPanelBg));
+        dc.Clear();
+        wxFont font = parent ? parent->GetFont()
+                             : wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+        font.MakeBold();
+        font.SetPointSize(10);
+        dc.SetFont(font);
+        dc.SetTextForeground(kText);
+        dc.DrawLabel("?", wxRect(0, 0, 18, 18), wxALIGN_CENTER);
+        dc.SelectObject(wxNullBitmap);
+    }
+    auto* button = new wxButton(parent, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                wxSize(width, height), wxBU_EXACTFIT);
+    button->SetBackgroundColour(kPanelBg);
+    button->SetBitmap(bitmap);
+    button->SetMinSize(wxSize(width, height));
     button->SetToolTip(title);
     button->Bind(wxEVT_BUTTON, [parent, title, text](wxCommandEvent&) {
         wxMessageBox(text, title, wxOK | wxICON_INFORMATION, parent);
     });
     return button;
+}
+
+/// A checkbox followed by a small help button at the end of its text. The help
+/// text is written for a non-technical reader and opens only when clicked.
+struct CheckBoxWithHelp {
+    wxPanel* panel = nullptr;
+    wxCheckBox* check = nullptr;
+};
+
+inline CheckBoxWithHelp checkbox_with_help(wxWindow* parent, const wxString& label,
+                                           const wxString& title, const wxString& help) {
+    CheckBoxWithHelp result;
+    result.panel = new wxPanel(parent, wxID_ANY);
+    result.panel->SetBackgroundColour(kWindowBg);
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    result.check = new wxCheckBox(result.panel, wxID_ANY, label);
+    row->Add(result.check, 0, wxALIGN_CENTER_VERTICAL);
+    if (!help.empty()) {
+        auto* button = help_button(result.panel, title, help, wxSize(20, 20));
+        button->SetName("Help: " + title);
+        row->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 4);
+    }
+    result.panel->SetSizer(row);
+    return result;
+}
+
+/// Remember the scroll position of a scrolled window across focus changes and
+/// window activation, so returning to the window never jumps back to the top.
+inline void preserve_scroll_position(wxScrolledWindow* view) {
+    if (!view) return;
+    auto position = std::make_shared<wxPoint>(view->GetViewStart());
+    auto remember = [view, position]() {
+        if (view) *position = wxPoint(view->GetViewStart());
+    };
+    auto rememberLater = [view, remember]() {
+        if (view) view->CallAfter(remember);
+    };
+#define DUPLI_TRACK_SCROLL_EVENT(EVENT)                                              \
+    view->Bind(EVENT, [view, rememberLater](wxScrollWinEvent& event) {              \
+        event.Skip();                                                               \
+        rememberLater();                                                            \
+    });
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_TOP)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_BOTTOM)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_LINEUP)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_LINEDOWN)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_PAGEUP)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_PAGEDOWN)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_THUMBTRACK)
+    DUPLI_TRACK_SCROLL_EVENT(wxEVT_SCROLLWIN_THUMBRELEASE)
+#undef DUPLI_TRACK_SCROLL_EVENT
+    view->Bind(wxEVT_KILL_FOCUS, [view, position](wxFocusEvent& event) {
+        *position = wxPoint(view->GetViewStart());
+        event.Skip();
+    });
+    auto restore = [view, position]() {
+        if (!view) return;
+        view->CallAfter([view, position] {
+            if (view) view->Scroll(position->x, position->y);
+        });
+    };
+    view->Bind(wxEVT_SET_FOCUS, [restore](wxFocusEvent& event) {
+        event.Skip();
+        restore();
+    });
+    view->Bind(wxEVT_CHILD_FOCUS, [restore](wxChildFocusEvent& event) {
+        event.Skip();
+        restore();
+    });
 }
 
 /// Enable/disable a coloured button.

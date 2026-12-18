@@ -12,6 +12,7 @@
 #include "dupli/gui/wx_utils.hpp"
 
 #include <wx/msgdlg.h>
+#include <wx/scrolwin.h>
 #include <wx/utils.h>
 #include <wx/version.h>
 
@@ -77,14 +78,44 @@ void DupliMainFrame::create_tabs() {
     m_notebook->SetBackgroundColour(theme::kWindowBg);
     m_notebook->SetForegroundColour(theme::kText);
 
-    m_scanTab = new ScanTab(m_notebook);
-    m_notebook->AddPage(m_scanTab, "Duplicate Files", true);
+    // Every tab lives inside a two-axis scrolled host so content that is wider
+    // or taller than the window can still be reached with scrollbars.
+    auto make_host = [this]() {
+        auto* host = new wxScrolledWindow(m_notebook, wxID_ANY, wxDefaultPosition,
+                                          wxDefaultSize, wxVSCROLL | wxHSCROLL);
+        host->SetScrollRate(12, 12);
+        host->SetMinSize(wxSize(200, 160));
+        theme::preserve_scroll_position(host);
+        host->Bind(wxEVT_SIZE, [host](wxSizeEvent& event) {
+            event.Skip();
+            host->CallAfter([host] {
+                host->Layout();
+                host->FitInside();
+            });
+        });
+        return host;
+    };
+    auto finish_host = [this](wxScrolledWindow* host, wxWindow* page, const wxString& label,
+                              bool selected) {
+        auto* hostSizer = new wxBoxSizer(wxVERTICAL);
+        hostSizer->Add(page, 1, wxEXPAND);
+        host->SetSizer(hostSizer);
+        m_notebook->AddPage(host, label, selected);
+        host->Layout();
+        host->FitInside();
+    };
 
-    m_sentencesTab = new UniqueSentencesTab(m_notebook);
-    m_notebook->AddPage(m_sentencesTab, "Unique Sentences");
+    wxScrolledWindow* scanHost = make_host();
+    m_scanTab = new ScanTab(scanHost);
+    finish_host(scanHost, m_scanTab, "Duplicate Files", true);
 
-    m_uselessTab = new UselessFilesTab(m_notebook);
-    m_notebook->AddPage(m_uselessTab, "Useless Files");
+    wxScrolledWindow* sentencesHost = make_host();
+    m_sentencesTab = new UniqueSentencesTab(sentencesHost);
+    finish_host(sentencesHost, m_sentencesTab, "Unique Sentences", false);
+
+    wxScrolledWindow* uselessHost = make_host();
+    m_uselessTab = new UselessFilesTab(uselessHost);
+    finish_host(uselessHost, m_uselessTab, "Useless Files", false);
 
     m_settingsTab = new SettingsTab(m_notebook, [this]() {
         if (m_scanTab) m_scanTab->reload_settings();
@@ -153,36 +184,88 @@ void DupliMainFrame::on_about(wxCommandEvent&) {
 void DupliMainFrame::on_usage_help(wxCommandEvent&) {
     const wxString text =
         "Duplicate Files tab\n"
-        "  1. Select the folders to search and the destination for moved or copied files.\n"
-        "  2. Set search options and the operation, then press \"Search for duplicates\".\n"
-        "  3. Review the colour-coded results: green is the suggested copy to keep, orange a "
-        "duplicate, blue a unique file, red an unreadable entry.\n"
-        "  4. Untick anything that must not be de-duplicated, then press \"De-duplicate\".\n"
-        "  5. The play/pause button pauses a running search; Undo appears when there is "
-        "something to reverse.\n\n"
+        "  1. Select the folders to search and (for move/copy operations) the destination folder.\n"
+        "  2. Open Options to choose what to search, what De-duplicate does, perceptual "
+        "matching, and optional WebP conversion. Every option has a small help icon at the "
+        "right of its row that explains it in plain language.\n"
+        "  3. Press \"Search for duplicates\". The play/pause button pauses a running search, "
+        "and Close warns if a task is still running.\n"
+        "  4. Results are colour coded: green is the suggested copy to keep, orange a duplicate "
+        "or visually similar image, blue a unique file, red an unreadable entry.\n"
+        "  5. Use the search box and category selector to filter results. Every result set has "
+        "a \"View\" button at its right edge; clicking a file path also opens Duplicate "
+        "details with embedded previews. For image files (including WebP), hovering the "
+        "mouse over the path shows a small floating thumbnail.\n"
+        "  6. Untick anything that must not be de-duplicated. In Duplicate details, tick or "
+        "untick copies, choose which copy to keep, then press De-duplicate. \"Ignore these\" "
+        "closes the window and unticks that whole group in the results.\n"
+        "  7. \"De-duplicate\" applies the chosen operation only to the ticked entries after "
+        "confirmation. Undo appears when this workspace has completed changes to reverse.\n"
+        "  8. Lists keep their selected-row highlight, and scrolled sections remember their "
+        "scroll position when focus moves away and returns.\n\n"
+        "Perceptual matching (visually similar images)\n"
+        "  * Perceptual matching is OFF by default. Tick it in Options to find images that look "
+        "similar even when they are not byte-identical. It runs only when ticked.\n"
+        "  * By default the larger image is suggested as the copy to keep when sizes differ; "
+        "Options can prefer the smaller image instead.\n"
+        "  * Choose a hash grid size of 8, 16, 24, 32, 48, 64, 96, 128, a Custom size above 32 "
+        "(using the - and + buttons), or Actual image size. Actual image size hashes the "
+        "smaller image at its real pixel size and resizes the larger image in memory first; "
+        "it is computationally expensive.\n"
+        "  * \"Preview and test...\" lets you load two or more images (PNG, JPEG, BMP, GIF, "
+        "TIFF, WebP) and see their hashes at each grid size, including actual image size. "
+        "It shows MATCH in green and NO MATCH in red. The sample explanation collapses when "
+        "you load images and can be reopened with \"Show sample\". The preview is fully "
+        "scrollable in both directions.\n"
+        "  * Visually similar images appear in their own section immediately after Duplicate "
+        "files, are removed from the Unique files list, have checkboxes for de-duplication, "
+        "and open Duplicate details with image previews.\n\n"
+        "WebP images\n"
+        "  * Options has an unchecked-by-default choice to convert WebP files to PNG "
+        "automatically during a search. The original WebP is moved into a webp_bkp folder "
+        "beside it and a PNG copy is saved in its place. Every step is written to the "
+        "application log and the workspace log, and a dialog at the end lists the webp_bkp "
+        "backup folders. If conversion fails the original WebP is restored.\n\n"
         "Workspaces\n"
-        "  * A workspace stores folders, destination, options and the undo journal. It is saved as "
-        "you change it and the most recent one opens automatically.\n"
+        "  * A workspace stores folders, destination, options, text sources, quarantine "
+        "history and the undo journal. It saves as you change it and the most recent one "
+        "opens automatically.\n"
         "  * \"Workspace...\" lets you open, create or delete a workspace and save a report.\n"
-        "  * The workspace folder can be changed in Options or Settings.\n\n"
-        "Safety\n"
-        "  * Nothing is deleted. Duplicates are moved, never removed.\n"
-        "  * Every source is re-hashed immediately before it is touched; a changed file is refused.\n"
-        "  * An existing destination file is never overwritten; a free name is chosen.\n"
-        "  * Incomplete searches never claim that a file is unique.\n\n"
+        "  * Folder lists in Select folders and Useless Files let you double-click a path to "
+        "edit it; Enter accepts only an existing folder, otherwise an error appears and the "
+        "previous valid path is kept.\n\n"
         "Unique Sentences tab\n"
-        "  * Add text files or pasted text. The comparison runs automatically when you close the "
-        "source dialog.\n"
-        "  * By default each non-empty line is one sentence. Custom start/end markers can group "
-        "several lines into one sentence.\n"
-        "  * Click a result to see every occurrence and its source. \"View result\" opens the unique "
-        "sentences in an editable window with copy and save.\n\n"
+        "  * Add text files or pasted text. The comparison runs automatically when you close "
+        "the source dialog.\n"
+        "  * Each comparison option has a help icon that explains it. By default each "
+        "non-empty line is one sentence; custom start/end markers can group several lines "
+        "into one sentence.\n"
+        "  * Click a result to preview the sentence and every occurrence and source. \"View "
+        "result\" opens the unique sentences in an editable window with copy and save.\n\n"
         "Useless Files tab\n"
-        "  * Choose folders and a file policy, then scan. Matches are listed pre-selected; untick "
-        "anything to keep.\n"
-        "  * Quarantine moves them to a folder you choose, preserving relative paths and never "
-        "overwriting.\n"
-        "  * \"Undo quarantined...\" restores individual files that this workspace quarantined.";
+        "  * Choose folders and a file policy, then scan. Matches are listed pre-selected; "
+        "untick anything to keep. Every checkbox has a help icon.\n"
+        "  * When a scan finishes, the full message and every warning are shown in a dialog "
+        "and written to the log, so warnings are never cut off by an ellipsis.\n"
+        "  * Quarantine moves matches to a folder you choose, preserving relative paths and "
+        "never overwriting. \"Undo quarantined...\" restores individual files.\n\n"
+        "Settings tab\n"
+        "  * Confirmation prompts, multithreading (on by default), diagnostic logging (on by "
+        "default), how many rotated log files to retain, and the workspace folder can be "
+        "changed here. The page adjusts with the window size and scrolls in both directions "
+        "when needed.\n"
+        "  * With multithreading enabled the program inspects each selected folder's storage "
+        "medium: SSDs, NVMe drives, network shares and RAM disks use a worker pool, while "
+        "spinning HDDs and unidentifiable devices stay single-threaded. Untick the option to "
+        "force single-threaded processing everywhere.\n\n"
+        "Safety\n"
+        "  * Nothing is deleted. Duplicates are moved or copied, never removed.\n"
+        "  * Every source is re-hashed immediately before it is touched; a changed file is "
+        "refused. An existing destination file is never overwritten.\n"
+        "  * Incomplete searches never claim that a file is unique; read the full warning "
+        "message and unreadable-entry list before acting.\n"
+        "  * Dialog box Close buttons are not repeated at the bottom: use the window title "
+        "bar close control or Escape.";
     wxMessageBox(text, "How to use Duplicate Manager", wxOK | wxICON_INFORMATION, this);
 }
 

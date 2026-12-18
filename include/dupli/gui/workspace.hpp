@@ -37,8 +37,13 @@ struct WorkspaceState {
     bool compare_trees = true;
     std::string mode = "quarantine";
     bool perceptual_hash_enabled = false;
-    int perceptual_hash_size = 16;
+    int perceptual_hash_size = 16; // 0 means "Actual image size"
     bool perceptual_keep_smaller = false;
+    /// Automatically move each WebP file into a webp_bkp folder and write a
+    /// PNG copy where the WebP used to be (unchecked by default).
+    bool convert_webp_to_png = false;
+    /// Appended log of every WebP conversion made in this workspace.
+    std::vector<std::string> webp_conversion_log;
     /// True when a scan was stopped by the user or the program closed mid-run.
     bool scan_interrupted = false;
 

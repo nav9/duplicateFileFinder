@@ -51,7 +51,8 @@ public:
     Result<ScanResult> scan(const ScanOptions& options) const;
     Result<ClassificationResult> classify(
         const ScanResult& scan_result,
-        const std::function<void(const std::filesystem::path&)>& progress = {}) const;
+        const std::function<void(const std::filesystem::path&)>& progress = {},
+        bool multithreading_enabled = true) const;
     Result<ActionPlan> create_plan(const PlanRequest& request) const;
     Result<ValidationResult> validate(const ActionPlan& plan, const ApprovalSet& approvals) const;
     Result<ExecutionReport> execute(const ActionPlan& plan, const ApprovalSet& approvals) const;

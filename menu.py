@@ -210,20 +210,22 @@ class DuplicateManagerMenu:
         print("  BLAKE3: vendored in third_party/blake3 - CMake builds it, no install needed.")
         print("  wxWidgets (optional, GUI only): "
               f"{'found' if self.wxwidgets_available() else 'not found'}")
+        print("  OpenCV (GUI image/WebP support): "
+              f"{'found' if self.opencv_available() else 'not found'}")
 
         print("\nSuggested commands (run them yourself; this menu never elevates):")
         if self.os_name == "Linux":
-            print("  Debian/Ubuntu: sudo apt-get install build-essential cmake libwxgtk3.2-dev")
-            print("  Fedora:        sudo dnf install gcc-c++ cmake wxGTK-devel")
-            print("  Arch:          sudo pacman -S base-devel cmake wxwidgets-gtk3")
-            print("  Core and CLI build without wxWidgets; only the GUI needs it.")
+            print("  Debian/Ubuntu: sudo apt-get install build-essential cmake libwxgtk3.2-dev libopencv-dev")
+            print("  Fedora:        sudo dnf install gcc-c++ cmake wxGTK-devel opencv-devel")
+            print("  Arch:          sudo pacman -S base-devel cmake wxwidgets-gtk3 opencv")
+            print("  Core and CLI build without wxWidgets or OpenCV; the GUI needs both.")
         elif self.os_name == "Darwin":
-            print("  brew install cmake wxwidgets")
+            print("  brew install cmake wxwidgets opencv")
         elif self.os_name == "Windows":
             print("  winget install Kitware.CMake")
-            print("  wxWidgets: vcpkg install wxwidgets (or install from wxwidgets.org)")
+            print("  wxWidgets and OpenCV: vcpkg install wxwidgets opencv")
         else:
-            print("  Unknown OS: install CMake, a C++20 compiler and optionally wxWidgets.")
+            print("  Unknown OS: install CMake, a C++20 compiler, wxWidgets and OpenCV (libopencv-dev).")
 
         print("\nAutomatic installation is intentionally not performed: package managers "
               "need user consent and often administrator rights.")
@@ -232,6 +234,16 @@ class DuplicateManagerMenu:
         try:
             result = subprocess.run(
                 ["cmake", "--find-package", "-DNAME=wxWidgets", "-DCOMPILER_ID=GNU",
+                 "-DLANGUAGE=CXX", "-DMODE=EXIST"],
+                capture_output=True, text=True, check=False)
+            return result.returncode == 0
+        except OSError:
+            return False
+
+    def opencv_available(self) -> bool:
+        try:
+            result = subprocess.run(
+                ["cmake", "--find-package", "-DNAME=OpenCV", "-DCOMPILER_ID=GNU",
                  "-DLANGUAGE=CXX", "-DMODE=EXIST"],
                 capture_output=True, text=True, check=False)
             return result.returncode == 0
@@ -306,6 +318,8 @@ class DuplicateManagerMenu:
         check("an empty test run is not success", 8 != 0)
         check("wxWidgets discovery returns a boolean",
               isinstance(self.wxwidgets_available(), bool))
+        check("OpenCV discovery returns a boolean",
+              isinstance(self.opencv_available(), bool))
 
         print(f"\nSelf-check: {len(failures)} failure(s).")
         return 0 if not failures else 1

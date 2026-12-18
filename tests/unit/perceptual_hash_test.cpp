@@ -82,6 +82,28 @@ int main() {
     assert(!PerceptualHasher::valid_size(1024));
     assert(!PerceptualHasher::compute(left_right, 1).valid());
 
+    // A grid larger than the source image still yields a valid hash.
+    const GrayscaleImage tiny = make_pattern(10, 7, 0);
+    const auto tinyLarge = PerceptualHasher::compute(tiny, 64);
+    assert(tinyLarge.valid() && tinyLarge.bit_count() == 64u * 64u);
+
+    // Actual-size hashes resize the larger image to the smaller image's size in
+    // memory before comparing, and prioritize the smaller image's dimensions.
+    const GrayscaleImage largePattern = make_pattern(120, 80, 0);
+    const auto actualPair = PerceptualHasher::compute_actual_pair(largePattern, tiny);
+    assert(actualPair.first.valid() && actualPair.second.valid());
+    assert(actualPair.first.grid_width() == 10 && actualPair.first.grid_height() == 7);
+    assert(actualPair.second.grid_width() == 10 && actualPair.second.grid_height() == 7);
+    // White left / dark right stays the same pattern after resizing.
+    const auto consistent = PerceptualHasher::compute_actual_pair(largePattern, tiny);
+    assert(PerceptualHasher::is_match(consistent.first, consistent.second));
+
+    // Different actual-size images at equal dimensions are not matches.
+    const auto mismatch = PerceptualHasher::compute_actual_pair(make_pattern(64, 64, 0),
+                                                                make_pattern(64, 64, 1));
+    assert(mismatch.first.valid() && mismatch.second.valid());
+    assert(!PerceptualHasher::is_match(mismatch.first, mismatch.second));
+
     // Invalid images produce an invalid hash instead of a false match.
     GrayscaleImage broken;
     broken.width = 10;

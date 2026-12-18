@@ -28,22 +28,52 @@ struct PreviewEntry {
     uintmax_t size = 0;
 };
 
-/// Thin dynamic wrapper around libmpv. The library is loaded at runtime so the
-/// program still starts when libmpv is not installed; in that case available()
-/// is false and the preview panel shows an explanatory fallback.
-///
-/// Video uses libmpv's software render API (vo=libmpv) into a memory buffer,
-/// which is copied into a wxBitmap inside the panel. No player window is opened.
-/// Audio uses the same player for transport, seek, position and volume.
-class MpvPlayer {
+/// In-window video player backed by OpenCV VideoCapture. Frames are decoded
+/// with OpenCV and copied into a wxBitmap inside the panel; no player window is
+/// opened. OpenCV cannot output audio, so video sound is left to an external
+/// application.
+class OpenCvVideoPlayer {
 public:
-    MpvPlayer();
-    ~MpvPlayer();
-    MpvPlayer(const MpvPlayer&) = delete;
-    MpvPlayer& operator=(const MpvPlayer&) = delete;
+    OpenCvVideoPlayer();
+    ~OpenCvVideoPlayer();
+    OpenCvVideoPlayer(const OpenCvVideoPlayer&) = delete;
+    OpenCvVideoPlayer& operator=(const OpenCvVideoPlayer&) = delete;
 
     bool available() const;
-    bool load(const std::filesystem::path& path, bool video);
+    bool load(const std::filesystem::path& path);
+    void close();
+
+    void set_paused(bool paused);
+    bool paused() const;
+    void toggle_pause();
+    void seek_absolute(double seconds);
+
+    double duration() const;
+    double time_pos() const;
+
+    /// Returns the current video frame when a new one is ready. Returns true
+    /// when `rgb` and the dimensions now hold a fresh frame (three bytes per
+    /// pixel).
+    bool render_frame(std::vector<uint8_t>& rgb, int& width, int& height);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+/// Thin dynamic wrapper around libmpv for audio-only playback. The library is
+/// loaded at runtime so the program still starts when libmpv is not installed;
+/// in that case available() is false and the preview panel shows an explanatory
+/// fallback. Video preview uses OpenCV and does not depend on libmpv.
+class MpvAudioPlayer {
+public:
+    MpvAudioPlayer();
+    ~MpvAudioPlayer();
+    MpvAudioPlayer(const MpvAudioPlayer&) = delete;
+    MpvAudioPlayer& operator=(const MpvAudioPlayer&) = delete;
+
+    bool available() const;
+    bool load(const std::filesystem::path& path);
     void close();
 
     void set_paused(bool paused);
@@ -56,19 +86,15 @@ public:
     double duration() const;
     double time_pos() const;
 
-    /// Renders the next video frame when mpv has one. Returns true when `rgb`
-    /// and the dimensions now hold a fresh frame (three bytes per pixel).
-    bool render_frame(std::vector<uint8_t>& rgb, int& width, int& height);
-
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
 
-/// Shows images, text, video frames and an audio card inside the panel. Video is
-/// decoded by libmpv's software renderer into a bitmap, so it stays inside the
-/// details window instead of opening a separate player; audio uses the same
-/// embedded player with its own card and transport controls.
+/// Shows images, text, video frames and an audio card inside the panel. Images
+/// and video frames are decoded by OpenCV into bitmaps, so media stays inside
+/// the details window instead of opening a separate player; audio uses the
+/// optional embedded libmpv player with its own card and transport controls.
 class FilePreviewPanel : public wxPanel {
 public:
     explicit FilePreviewPanel(wxWindow* parent);
@@ -88,6 +114,12 @@ private:
     void open_external();
     void choose_application();
     void open_with_application();
+    bool media_ready() const;
+    bool media_paused() const;
+    double media_duration() const;
+    double media_position() const;
+    void toggle_media_pause();
+    void seek_media(double seconds);
     void update_media_controls();
     void update_media_time();
     void on_media_timer(wxTimerEvent& event);
@@ -118,7 +150,8 @@ private:
     wxButton* m_openWithApp = nullptr;
 
     wxTimer m_mediaTimer;
-    std::unique_ptr<MpvPlayer> m_player;
+    std::unique_ptr<OpenCvVideoPlayer> m_videoPlayer;
+    std::unique_ptr<MpvAudioPlayer> m_audioPlayer;
     std::filesystem::path m_path;
     wxImage m_fullImage;
     std::vector<uint8_t> m_videoRgb;
@@ -143,9 +176,11 @@ private:
 class DetailsDialog : public wxDialog {
 public:
     using DedupeHandler = std::function<void(std::vector<std::filesystem::path>)>;
+    using IgnoreHandler = std::function<void()>;
 
     DetailsDialog(wxWindow* parent, const wxString& title, std::vector<PreviewEntry> entries,
-                  size_t initialCopy, bool duplicates, DedupeHandler onDedupe);
+                  size_t initialCopy, bool duplicates, DedupeHandler onDedupe,
+                  IgnoreHandler onIgnore = {});
 
 private:
     void build_duplicates(wxWindow* parent, wxSizer* outer);
@@ -161,6 +196,7 @@ private:
     void show_slideshow();
     void show_thumbnails();
     void on_dedupe();
+    void on_ignore();
     std::vector<size_t> copy_indices() const;
     wxString describe(size_t index) const;
 
@@ -170,6 +206,7 @@ private:
     std::vector<bool> m_dedupeMarked;
     bool m_duplicates = false;
     DedupeHandler m_onDedupe;
+    IgnoreHandler m_onIgnore;
 
     // Header controls for the left (kept) and right (copy) previews.
     wxStaticText* m_leftName = nullptr;
@@ -179,6 +216,8 @@ private:
     wxStaticText* m_copyMeta = nullptr;
     wxButton* m_copyKeep = nullptr;
     wxCheckBox* m_copyDedupe = nullptr;
+    wxButton* m_previousCopy = nullptr;
+    wxButton* m_nextCopy = nullptr;
 
     FilePreviewPanel* m_leftPreview = nullptr;
     FilePreviewPanel* m_copyPreview = nullptr;

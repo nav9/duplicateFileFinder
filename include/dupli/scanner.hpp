@@ -32,6 +32,12 @@ struct ScanOptions {
     /// Optional cancellation check, called between entries. Returning true
     /// stops the traversal; callers treat a truncated result as cancelled.
     std::function<bool()> should_cancel;
+    /// When true (default), traversal uses a worker pool if the roots reside
+    /// on SSD/NVMe, a network share or a RAM disk. Set false to force one thread.
+    bool multithreading_enabled = true;
+    /// 0 selects the hardware worker count; values above 1 override it when
+    /// multithreading and storage detection allow parallel traversal.
+    size_t worker_threads = 0;
 };
 
 // A problem encountered while scanning. Scans continue after these are
@@ -71,6 +77,8 @@ struct ScanResult {
     bool complete = true;
     bool has_skipped_links = false;
     bool truncated = false;
+    /// True when the traversal actually used the multi-threaded worker pool.
+    bool multithreaded = false;
 
     std::vector<ScannedEntry> files() const;
     std::vector<ScannedEntry> directories() const;

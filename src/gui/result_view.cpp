@@ -1,13 +1,19 @@
 #include "dupli/gui/result_view.hpp"
 
+#include "dupli/gui/image_io.hpp"
 #include "dupli/gui/preview_dialog.hpp"
 #include "dupli/gui/theme.hpp"
 #include "dupli/gui/wx_utils.hpp"
 
 #include <wx/dcbuffer.h>
+#include <wx/display.h>
+#include <wx/popupwin.h>
 #include <wx/sizer.h>
+#include <wx/statbmp.h>
+#include <wx/utils.h>
 
 #include <algorithm>
+#include <cctype>
 #include <string>
 #include <utility>
 
@@ -77,6 +83,20 @@ public:
 
     void update_size() { update_parts(); }
 
+    void set_hover_handlers(std::function<void()> onEnter, std::function<void()> onLeave) {
+        for (wxWindow* window : {static_cast<wxWindow*>(this), static_cast<wxWindow*>(m_before),
+                                 static_cast<wxWindow*>(m_hit), static_cast<wxWindow*>(m_after)}) {
+            window->Bind(wxEVT_ENTER_WINDOW, [onEnter](wxMouseEvent& event) {
+                if (onEnter) onEnter();
+                event.Skip();
+            });
+            window->Bind(wxEVT_LEAVE_WINDOW, [onLeave](wxMouseEvent& event) {
+                if (onLeave) onLeave();
+                event.Skip();
+            });
+        }
+    }
+
 private:
     void update_parts() {
         const wxFont base = GetFont();
@@ -117,9 +137,70 @@ private:
     wxStaticText* m_after = nullptr;
 };
 
+/// Small borderless popup that shows a thumbnail while the mouse rests on an
+/// image path. It hides again when the mouse leaves the path.
+class ThumbnailPopup : public wxPopupWindow {
+public:
+    explicit ThumbnailPopup(wxWindow* parent) : wxPopupWindow(parent, wxBORDER_SIMPLE) {
+        SetBackgroundColour(theme::kFieldBg);
+        m_bitmap = new wxStaticBitmap(this, wxID_ANY, wxBitmap());
+        auto* sizer = new wxBoxSizer(wxVERTICAL);
+        sizer->Add(m_bitmap, 0, wxALL, 4);
+        SetSizer(sizer);
+        Hide();
+    }
+
+    void show_for(const std::filesystem::path& path) {
+        wxImage image;
+        if (!decode_image(path, image) || !image.IsOk()) {
+            Hide();
+            return;
+        }
+        const wxImage thumb = scale_image_to_fit(image, 240, 180);
+        if (!thumb.IsOk()) {
+            Hide();
+            return;
+        }
+        m_bitmap->SetBitmap(wxBitmap(thumb));
+        m_bitmap->SetMinSize(wxSize(thumb.GetWidth(), thumb.GetHeight()));
+        Fit();
+        const wxPoint mouse = wxGetMousePosition();
+        wxDisplay display(0);
+        const wxRect area = display.IsOk() ? display.GetClientArea() : wxRect(0, 0, 1366, 768);
+        int x = mouse.x + 16;
+        int y = mouse.y + 16;
+        if (x + GetSize().x > area.GetRight()) x = std::max(area.GetLeft(), mouse.x - GetSize().x - 8);
+        if (y + GetSize().y > area.GetBottom()) y = std::max(area.GetTop(), mouse.y - GetSize().y - 8);
+        Move(wxPoint(x, y));
+        Show();
+    }
+
+private:
+    wxStaticBitmap* m_bitmap = nullptr;
+};
+
+namespace {
+
+bool image_extension(const std::filesystem::path& path) {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    static const std::set<std::string> kExtensions = {".png", ".jpg", ".jpeg", ".gif",
+                                                      ".bmp", ".tif", ".tiff", ".webp",
+                                                      ".ico", ".tga"};
+    return kExtensions.count(extension) != 0;
+}
+
+} // namespace
+
 ResultView::ResultView(wxWindow* parent) : wxPanel(parent, wxID_ANY) {
     create_controls();
+    m_hoverPreview = new ThumbnailPopup(this);
     clear(m_empty_message);
+}
+
+ResultView::~ResultView() {
+    if (m_hoverPreview) m_hoverPreview->Hide();
 }
 
 void ResultView::create_controls() {
@@ -163,6 +244,7 @@ void ResultView::create_controls() {
     m_rowsHost->SetScrollRate(12, 12);
     m_rows = new wxBoxSizer(wxVERTICAL);
     m_rowsHost->SetSizer(m_rows);
+    theme::preserve_scroll_position(m_rowsHost);
     sizer->Add(m_rowsHost, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 6);
 
     SetSizer(sizer);
@@ -180,9 +262,11 @@ void ResultView::clear(const wxString& message) {
     m_classification.reset();
     m_report.reset();
     m_duplicateRows.clear();
+    m_perceptualRows.clear();
     m_uniqueRows.clear();
     m_unchecked.clear();
     m_sectionHeaders.clear();
+    if (m_hoverPreview) m_hoverPreview->Hide();
     if (m_rows) m_rows->Clear(true);
     m_empty_message = message;
     if (m_headline) {
@@ -214,11 +298,6 @@ void ResultView::add_section_header(const wxString& text, const wxColour& colour
     label->update_size();
     rowSizer->Add(label, 0, wxALIGN_CENTER_VERTICAL);
 
-    if (!helpText.empty()) {
-        auto* help = theme::help_button(row, helpTitle, helpText);
-        help->SetName("Help: " + helpTitle);
-        rowSizer->Add(help, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
-    }
     rowSizer->AddStretchSpacer(1);
 
     auto* up = theme::icon_button(row, wxID_ANY, wxART_GO_UP, "Previous section",
@@ -229,6 +308,12 @@ void ResultView::add_section_header(const wxString& text, const wxColour& colour
     down->SetName("Next section");
     rowSizer->Add(up, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
     rowSizer->Add(down, 0, wxALIGN_CENTER_VERTICAL);
+    if (!helpText.empty()) {
+        // The help icon sits at the right extreme of the section row.
+        auto* help = theme::help_button(row, helpTitle, helpText);
+        help->SetName("Help: " + helpTitle);
+        rowSizer->Add(help, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 6);
+    }
     row->SetSizer(rowSizer);
 
     const int index = static_cast<int>(m_sectionHeaders.size());
@@ -273,8 +358,8 @@ void ResultView::show_scan(std::shared_ptr<const ScanResult> scan,
 
 std::vector<DuplicateGroup> ResultView::selected_duplicate_groups() const {
     std::vector<DuplicateGroup> result;
-    for (const auto& row : m_duplicateRows) {
-        if (row.group.files.size() < 2) continue;
+    auto append = [this, &result](const DuplicateRowData& row) {
+        if (row.group.files.size() < 2) return;
         DuplicateGroup selected;
         selected.digest_hex = row.group.digest_hex;
         selected.size = row.group.size;
@@ -286,7 +371,9 @@ std::vector<DuplicateGroup> ResultView::selected_duplicate_groups() const {
             }
         }
         if (selected.files.size() > 1) result.push_back(std::move(selected));
-    }
+    };
+    for (const auto& row : m_duplicateRows) append(row);
+    for (const auto& row : m_perceptualRows) append(row.row);
     return result;
 }
 
@@ -360,6 +447,52 @@ void ResultView::toggle_group(DuplicateRowData& row, bool checked) {
     update_headline();
 }
 
+void ResultView::ignore_paths(const std::vector<std::filesystem::path>& paths) {
+    std::set<std::string> targets;
+    for (const auto& path : paths) targets.insert(path_to_utf8(path));
+    auto apply = [this, &targets](DuplicateRowData& row) {
+        bool touched = false;
+        for (size_t index = 1; index < row.group.files.size(); ++index) {
+            const std::string key = path_to_utf8(row.group.files[index].path);
+            if (targets.count(key) == 0) continue;
+            m_unchecked.insert(key);
+            touched = true;
+        }
+        // If the details window was opened for a group whose keeper path is the
+        // only match, still treat the whole group as ignored.
+        if (!touched && !row.group.files.empty() &&
+            targets.count(path_to_utf8(row.group.files.front().path)) != 0) {
+            for (size_t index = 1; index < row.group.files.size(); ++index) {
+                m_unchecked.insert(path_to_utf8(row.group.files[index].path));
+            }
+            touched = true;
+        }
+        if (!touched) return;
+        for (auto& entry : row.duplicateChecks) entry.first->SetValue(false);
+        if (row.groupCheck) row.groupCheck->SetValue(false);
+    };
+    for (auto& row : m_duplicateRows) apply(row);
+    for (auto& row : m_perceptualRows) apply(row.row);
+    update_headline();
+}
+
+void ResultView::attach_image_hover(FilterLabel* label, const std::filesystem::path& path) {
+    if (!label || !m_hoverPreview || !image_extension(path)) return;
+    // The thumbnail replaces the text tooltip so the two never overlap.
+    label->SetToolTip(static_cast<wxToolTip*>(nullptr));
+    label->set_hover_handlers(
+        [this, path]() { if (m_hoverPreview) m_hoverPreview->show_for(path); },
+        [this, label]() {
+            if (!m_hoverPreview) return;
+            CallAfter([this, label]() {
+                if (!m_hoverPreview || !label) return;
+                if (!label->GetScreenRect().Contains(wxGetMousePosition())) {
+                    m_hoverPreview->Hide();
+                }
+            });
+        });
+}
+
 void ResultView::open_group_details(const DuplicateGroup& group, size_t initialCopy) {
     if (group.files.empty()) return;
     std::vector<PreviewEntry> entries;
@@ -380,6 +513,8 @@ void ResultView::open_group_details(const DuplicateGroup& group, size_t initialC
         entries.push_back(std::move(entry));
     }
 
+    std::vector<std::filesystem::path> allPaths;
+    for (const auto& file : group.files) allPaths.push_back(file.path);
     DetailsDialog dialog(
         this, "Duplicate details", std::move(entries), initialCopy, true,
         [this, group](std::vector<std::filesystem::path> dedupePaths) {
@@ -402,7 +537,63 @@ void ResultView::open_group_details(const DuplicateGroup& group, size_t initialC
             if (selected.files.size() > 1 && m_dedupeHandler) {
                 m_dedupeHandler({selected});
             }
-        });
+        },
+        [this, allPaths]() { ignore_paths(allPaths); });
+    dialog.ShowModal();
+}
+
+void ResultView::open_perceptual_details(const ReportGroup& reportGroup,
+                                         const DuplicateGroup& group, size_t initialCopy) {
+    if (group.files.empty()) return;
+    std::vector<PreviewEntry> entries;
+    for (size_t index = 0; index < group.files.size(); ++index) {
+        const ScannedEntry& file = group.files[index];
+        PreviewEntry entry;
+        entry.path = file.path;
+        entry.size = file.size;
+        entry.note = index == 0 ? "Suggested copy to keep" : "Visually similar image";
+        entry.details = "Path: " + wxFromPath(file.path) +
+                        "\nRelative path: " + wxFromPath(file.relative_path) +
+                        "\nSize: " + format_bytes(file.size) +
+                        "\nRole: " + entry.note +
+                        "\n\n" + fromUtf8(reportGroup.title) + "\n" +
+                        fromUtf8(reportGroup.evidence) +
+                        "\n\nThese images are visually similar, not proven byte-identical. Review both "
+                        "previews before de-duplicating; untick anything you want to keep.";
+        entries.push_back(std::move(entry));
+    }
+    std::vector<std::filesystem::path> allPaths;
+    for (const auto& file : group.files) allPaths.push_back(file.path);
+    DetailsDialog dialog(
+        this, "Duplicate details", std::move(entries), initialCopy, true,
+        [this, group](std::vector<std::filesystem::path> dedupePaths) {
+            std::set<std::string> dedupeKeys;
+            for (const auto& path : dedupePaths) dedupeKeys.insert(path_to_utf8(path));
+            DuplicateGroup selected;
+            selected.size = group.size;
+            for (const auto& file : group.files) {
+                if (dedupeKeys.find(path_to_utf8(file.path)) == dedupeKeys.end() &&
+                    selected.files.empty()) {
+                    selected.files.push_back(file);
+                    selected.size = file.size;
+                    if (m_classification) {
+                        auto digest = m_classification->grouping.digest_by_id.find(file.id);
+                        if (digest != m_classification->grouping.digest_by_id.end()) {
+                            selected.digest_hex = digest->second;
+                        }
+                    }
+                }
+            }
+            for (const auto& file : group.files) {
+                if (dedupeKeys.find(path_to_utf8(file.path)) != dedupeKeys.end()) {
+                    selected.files.push_back(file);
+                }
+            }
+            if (selected.files.size() > 1 && m_dedupeHandler) {
+                m_dedupeHandler({selected});
+            }
+        },
+        [this, allPaths]() { ignore_paths(allPaths); });
     dialog.ShowModal();
 }
 
@@ -444,8 +635,11 @@ void ResultView::open_details(const std::vector<std::filesystem::path>& paths,
 void ResultView::rebuild() {
     if (!m_rows || !m_scan || !m_classification || !m_report) return;
 
+    const wxPoint previousScroll = m_rowsHost ? wxPoint(m_rowsHost->GetViewStart()) : wxPoint(0, 0);
+    if (m_hoverPreview) m_hoverPreview->Hide();
     m_rows->Clear(true);
     m_duplicateRows.clear();
+    m_perceptualRows.clear();
     m_uniqueRows.clear();
     m_sectionHeaders.clear();
     m_rowsHost->Freeze();
@@ -507,17 +701,10 @@ void ResultView::rebuild() {
             groupSizer->AddStretchSpacer(1);
             // A low-emphasis link-style button at the end of each duplicate set
             // opens the same Duplicate details window as clicking a file row.
-            auto* detailsButton = new wxButton(groupRow, wxID_ANY, "View details",
-                                               wxDefaultPosition, wxDefaultSize,
-                                               wxBU_EXACTFIT | wxBORDER_NONE);
-            detailsButton->SetBackgroundColour(theme::kFieldBg);
-            detailsButton->SetForegroundColour(theme::kAccentSoft);
-            wxFont linkFont = detailsButton->GetFont();
-            linkFont.SetUnderlined(true);
-            detailsButton->SetFont(linkFont);
+            auto* detailsButton = theme::secondary_button(groupRow, wxID_ANY, "View");
             detailsButton->SetToolTip("Open the duplicate details window for this set");
-            detailsButton->SetName("View details");
-            detailsButton->SetMinSize(wxSize(-1, 22));
+            detailsButton->SetName("View");
+            detailsButton->SetMinSize(wxSize(64, theme::kButtonHeight));
             detailsButton->Bind(wxEVT_BUTTON, [this, group](wxCommandEvent&) {
                 open_group_details(group, 0);
             });
@@ -557,6 +744,7 @@ void ResultView::rebuild() {
                         open_group_details(group, keeper ? 0 : index - 1);
                     });
                 pathLabel->set_needle(needle);
+                attach_image_hover(pathLabel, file.path);
                 rowSizer->Add(pathLabel, 0, wxALIGN_CENTER_VERTICAL);
                 row->SetSizer(rowSizer);
                 m_rows->Add(row, 0, wxLEFT | wxRIGHT, 12);
@@ -586,6 +774,173 @@ void ResultView::rebuild() {
                 }
             });
             m_duplicateRows.push_back(std::move(data));
+        }
+    }
+
+    // --- Visually similar images (perceptual hash) -------------------------
+    // Shown immediately after exact duplicate files. These groups have the same
+    // checkbox controls as exact duplicates and open the same Duplicate details
+    // preview when clicked.
+    const bool wantPerceptual = selected == 0 || selected == 1;
+    const ReportCategory* perceptualCategory =
+        m_report ? find_category(*m_report, "perceptual_similar_images") : nullptr;
+    if (wantPerceptual && perceptualCategory && !perceptualCategory->groups.empty()) {
+        const wxString helpTitle = "Visually similar images";
+        const wxString helpText =
+            perceptualCategory->description.empty()
+                ? wxString("Images with similar perceptual hashes. They are not proven "
+                           "byte-identical. Tick or untick them like duplicate files before "
+                           "de-duplicating.")
+                : fromUtf8(perceptualCategory->description);
+        add_section_header(
+            "Visually similar images (perceptual hash) (" +
+                format_count(perceptualCategory->groups.size()) + ")",
+            theme::kDuplicateOrange, helpTitle, helpText);
+        ++renderedSections;
+
+        size_t rendered = 0;
+        for (const auto& reportGroup : perceptualCategory->groups) {
+            if (rendered >= kMaxReportGroups) break;
+            bool groupMatches = needle.empty() || matches(fromUtf8(reportGroup.title)) ||
+                                matches(fromUtf8(reportGroup.evidence));
+            for (const auto& item : reportGroup.items) {
+                if (matches(fromUtf8(item.path))) groupMatches = true;
+            }
+            if (!groupMatches) continue;
+            ++rendered;
+
+            PerceptualRowData data;
+            data.reportGroup = reportGroup;
+            data.row.group.digest_hex.clear();
+            bool firstEntry = true;
+            for (size_t itemIndex = 0; itemIndex < reportGroup.items.size(); ++itemIndex) {
+                const auto& item = reportGroup.items[itemIndex];
+                ScannedEntry entry;
+                if (m_scan) {
+                    for (const auto& scanned : m_scan->entries) {
+                        if (path_to_utf8(scanned.path) == item.path) {
+                            entry = scanned;
+                            break;
+                        }
+                    }
+                }
+                if (entry.path.empty()) {
+                    entry.path = path_from_utf8(item.path);
+                    entry.relative_path = entry.path.filename();
+                    entry.size = item.size;
+                    entry.is_file = true;
+                }
+                if (firstEntry) {
+                    data.row.group.size = entry.size;
+                    if (m_classification) {
+                        auto digest = m_classification->grouping.digest_by_id.find(entry.id);
+                        if (digest != m_classification->grouping.digest_by_id.end()) {
+                            data.row.group.digest_hex = digest->second;
+                        }
+                    }
+                    firstEntry = false;
+                }
+                data.row.group.files.push_back(std::move(entry));
+            }
+
+            auto* groupRow = new wxPanel(m_rowsHost, wxID_ANY);
+            groupRow->SetBackgroundColour(theme::kFieldBg);
+            auto* groupSizer = new wxBoxSizer(wxHORIZONTAL);
+            data.row.groupCheck = new wxCheckBox(groupRow, wxID_ANY, wxEmptyString);
+            data.row.groupCheck->SetName("Include every visually similar image in this group");
+            data.row.groupCheck->SetToolTip(
+                "Include every visually similar image in this group in de-duplication");
+            data.row.groupCheck->SetValue(true);
+            groupSizer->Add(data.row.groupCheck, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+            // Keep the group header compact so its View button stays at the
+            // right edge of the visible results; the full evidence is shown in
+            // Duplicate details and in the tooltip.
+            wxString titleText = fromUtf8(reportGroup.title) + "   -   " +
+                                 fromUtf8(reportGroup.evidence);
+            if (titleText.length() > 105) titleText = titleText.Left(102) + "...";
+            const ReportGroup groupCopy = reportGroup;
+            const DuplicateGroup duplicateCopy = data.row.group;
+            auto* titleLabel = new FilterLabel(
+                groupRow, titleText, theme::kText,
+                [this, groupCopy, duplicateCopy] {
+                    open_perceptual_details(groupCopy, duplicateCopy, 0);
+                });
+            titleLabel->set_needle(needle);
+            titleLabel->SetToolTip(fromUtf8(reportGroup.title) + "\n" +
+                                   fromUtf8(reportGroup.evidence));
+            groupSizer->Add(titleLabel, 0, wxALIGN_CENTER_VERTICAL);
+            groupSizer->AddStretchSpacer(1);
+            auto* viewButton = theme::secondary_button(groupRow, wxID_ANY, "View");
+            viewButton->SetToolTip("Open Duplicate details to compare these images");
+            viewButton->SetName("View");
+            viewButton->SetMinSize(wxSize(64, theme::kButtonHeight));
+            viewButton->Bind(wxEVT_BUTTON, [this, groupCopy, duplicateCopy](wxCommandEvent&) {
+                open_perceptual_details(groupCopy, duplicateCopy, 0);
+            });
+            groupSizer->Add(viewButton, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 10);
+            groupRow->SetSizer(groupSizer);
+            m_rows->Add(groupRow, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 8);
+
+            bool anyUnchecked = false;
+            for (size_t index = 0; index < data.row.group.files.size(); ++index) {
+                const ScannedEntry& file = data.row.group.files[index];
+                const bool keeper = index == 0;
+                const std::string key = path_to_utf8(file.path);
+                if (!keeper && m_unchecked.find(key) != m_unchecked.end()) anyUnchecked = true;
+                if (!matches(wxFromPath(file.path))) continue;
+
+                auto* row = new wxPanel(m_rowsHost, wxID_ANY);
+                row->SetBackgroundColour(theme::kFieldBg);
+                auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
+                if (keeper) {
+                    rowSizer->AddSpacer(26);
+                } else {
+                    auto* check = new wxCheckBox(row, wxID_ANY, wxEmptyString);
+                    check->SetName("Include " + key);
+                    check->SetToolTip("Include " + wxFromPath(file.path));
+                    check->SetValue(m_unchecked.find(key) == m_unchecked.end());
+                    data.row.duplicateChecks.emplace_back(check, key);
+                    rowSizer->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+                }
+                wxString label = wxFromPath(file.path);
+                if (keeper) {
+                    label += "   (suggested copy to keep)";
+                } else if (index < reportGroup.items.size() &&
+                           !reportGroup.items[index].note.empty()) {
+                    label += "   (" + fromUtf8(reportGroup.items[index].note) + ")";
+                }
+                const wxColour colour = keeper ? theme::kKeepGreen : theme::kDuplicateOrange;
+                auto* pathLabel = new FilterLabel(
+                    row, label, colour,
+                    [this, groupCopy, duplicateCopy, keeper, index] {
+                        open_perceptual_details(groupCopy, duplicateCopy,
+                                                keeper ? 0 : index - 1);
+                    });
+                pathLabel->set_needle(needle);
+                attach_image_hover(pathLabel, file.path);
+                rowSizer->Add(pathLabel, 0, wxALIGN_CENTER_VERTICAL);
+                row->SetSizer(rowSizer);
+                m_rows->Add(row, 0, wxLEFT | wxRIGHT, 12);
+                if (!keeper) {
+                    wxCheckBox* check = data.row.duplicateChecks.back().first;
+                    check->Bind(wxEVT_CHECKBOX, [this, check, key](wxCommandEvent&) {
+                        if (check->IsChecked()) {
+                            m_unchecked.erase(key);
+                        } else {
+                            m_unchecked.insert(key);
+                        }
+                        update_headline();
+                    });
+                }
+            }
+            data.row.groupCheck->SetValue(!anyUnchecked);
+            const size_t groupIndex = m_perceptualRows.size();
+            data.row.groupCheck->Bind(wxEVT_CHECKBOX, [this, groupIndex](wxCommandEvent& event) {
+                if (groupIndex < m_perceptualRows.size()) {
+                    toggle_group(m_perceptualRows[groupIndex].row, event.IsChecked());
+                }
+            });
+            m_perceptualRows.push_back(std::move(data));
         }
     }
 
@@ -626,6 +981,7 @@ void ResultView::rebuild() {
                                                            false);
                                           });
             label->set_needle(needle);
+            attach_image_hover(label, file.path);
             rowSizer->Add(label, 0, wxALIGN_CENTER_VERTICAL);
             row->SetSizer(rowSizer);
             m_rows->Add(row, 0, wxLEFT | wxRIGHT, 12);
@@ -680,7 +1036,6 @@ void ResultView::rebuild() {
             {"skipped_links", "Symbolic links (never followed)", false},
             {"excluded_entries", "Excluded entries", false},
             {"empty_directories", "Empty directories", false},
-            {"perceptual_similar_images", "Visually similar images (perceptual hash)", false},
             {"unreadable_entries", "Reported unreadable entries", false},
         };
         for (const auto& spec : specs) {
@@ -702,13 +1057,6 @@ void ResultView::rebuild() {
                     "overlap. A content-set match is different from an exact duplicate folder tree "
                     "and does not prove that the folders are identical.";
                 if (!category->description.empty()) helpText += "\n\n" + fromUtf8(category->description);
-            } else if (std::string(spec.id) == "perceptual_similar_images") {
-                helpTitle = "Visually similar images";
-                helpText = category->description.empty()
-                               ? wxString("Images with similar perceptual hashes. They are not "
-                                          "proven byte-identical and are never de-duplicated "
-                                          "automatically.")
-                               : fromUtf8(category->description);
             }
             add_section_header(fromUtf8(spec.title) + " (" + format_count(category->groups.size()) +
                                    ")",
@@ -768,6 +1116,7 @@ void ResultView::rebuild() {
     m_rowsHost->Layout();
     m_rowsHost->FitInside();
     m_rowsHost->Thaw();
+    m_rowsHost->Scroll(previousScroll.x, previousScroll.y);
 }
 
 void ResultView::on_filter_changed(wxCommandEvent&) { rebuild(); }

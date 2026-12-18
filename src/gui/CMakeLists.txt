@@ -13,6 +13,7 @@ add_executable(dupli_gui
     logger.cpp
     file_dialog_helper.cpp
     workspace.cpp
+    image_io.cpp
     operation_thread.cpp
     preview_dialog.cpp
     result_view.cpp
@@ -24,6 +25,7 @@ add_executable(dupli_gui
 
 target_include_directories(dupli_gui PRIVATE
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/third_party/opencv/include>
 )
 
 # Lets the perceptual-hash preview find the sample image in the source gallery
@@ -34,7 +36,17 @@ target_link_libraries(dupli_gui PRIVATE
     dupli_core
     dupli_platform
     ${wxWidgets_LIBRARIES}
+    ${DUPLI_OPENCV_TARGETS}
+    ${OpenCV_LIBS}
 )
+
+# When OpenCV is taken from third_party/opencv, embed the search path so the
+# built binary finds those libraries without changing the user's environment.
+if(DUPLI_OPENCV_TARGETS)
+    set_target_properties(dupli_gui PROPERTIES
+        BUILD_RPATH "${CMAKE_SOURCE_DIR}/third_party/opencv/lib"
+        INSTALL_RPATH "$ORIGIN/../lib")
+endif()
 
 target_compile_features(dupli_gui PRIVATE cxx_std_20)
 if(wxWidgets_DEFINITIONS)
