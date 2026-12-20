@@ -1,0 +1,61 @@
+# Finds the required libraries. When DFF_AUTO_INSTALL_DEPS is ON, missing
+# system packages are installed first by EnsureDependencies.cmake.
+
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        "-DDFF_AUTO_INSTALL_DEPS=${DFF_AUTO_INSTALL_DEPS}"
+        "-DDFF_GTKMM_PREFERENCE=${DFF_GTKMM_PREFERENCE}"
+        "-DDFF_SYSTEM_NAME=${CMAKE_SYSTEM_NAME}"
+        "-DDFF_CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/EnsureDependencies.cmake"
+    RESULT_VARIABLE DFF_DEPS_RESULT
+)
+if(NOT DFF_DEPS_RESULT EQUAL 0)
+    message(FATAL_ERROR
+        "Dependency setup failed. See the messages above, install the missing "
+        "packages manually, or run CMake again with -DDFF_AUTO_INSTALL_DEPS=ON."
+    )
+endif()
+
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+find_package(Boost 1.65 REQUIRED)
+
+if(TARGET Boost::headers)
+    set(DFF_BOOST_TARGET Boost::headers)
+elseif(TARGET Boost::boost)
+    set(DFF_BOOST_TARGET Boost::boost)
+else()
+    # Very old CMake/Boost combinations may not define imported targets.
+    add_library(dff_boost_headers INTERFACE)
+    target_include_directories(dff_boost_headers SYSTEM INTERFACE ${Boost_INCLUDE_DIRS})
+    set(DFF_BOOST_TARGET dff_boost_headers)
+endif()
+
+# Folder drag-and-drop on gtkmm 4 uses Gtk::DropTarget with GDK_TYPE_FILE_LIST,
+# which needs GTK 4.6 or newer.
+if(DFF_GTKMM_PREFERENCE STREQUAL "4")
+    pkg_check_modules(GTKMM4 REQUIRED IMPORTED_TARGET "gtkmm-4.0>=4.6")
+    set(DFF_GTKMM_MAJOR 4)
+    set(DFF_GTKMM_TARGET PkgConfig::GTKMM4)
+    set(DFF_GTKMM_VERSION "${GTKMM4_VERSION}")
+elseif(DFF_GTKMM_PREFERENCE STREQUAL "3")
+    pkg_check_modules(GTKMM3 REQUIRED IMPORTED_TARGET gtkmm-3.0)
+    set(DFF_GTKMM_MAJOR 3)
+    set(DFF_GTKMM_TARGET PkgConfig::GTKMM3)
+    set(DFF_GTKMM_VERSION "${GTKMM3_VERSION}")
+else()
+    pkg_check_modules(GTKMM4 QUIET IMPORTED_TARGET "gtkmm-4.0>=4.6")
+    if(GTKMM4_FOUND)
+        set(DFF_GTKMM_MAJOR 4)
+        set(DFF_GTKMM_TARGET PkgConfig::GTKMM4)
+        set(DFF_GTKMM_VERSION "${GTKMM4_VERSION}")
+    else()
+        pkg_check_modules(GTKMM3 REQUIRED IMPORTED_TARGET gtkmm-3.0)
+        set(DFF_GTKMM_MAJOR 3)
+        set(DFF_GTKMM_TARGET PkgConfig::GTKMM3)
+        set(DFF_GTKMM_VERSION "${GTKMM3_VERSION}")
+    endif()
+endif()
+
+message(STATUS "Using gtkmm ${DFF_GTKMM_VERSION} (gtkmm-${DFF_GTKMM_MAJOR}.0)")

@@ -1,0 +1,8 @@
+# LeakSanitizer suppressions.
+#
+# Keep this file limited to confirmed one-time allocations inside external
+# libraries. Leaks in project code must fail the tests.
+#
+# Fontconfig keeps its parsed font cache for the lifetime of the process.
+# GTK creates this cache during Gtk::Main / Gtk::init and never frees it.
+leak:libfontconfig.so
