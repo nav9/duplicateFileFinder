@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Duplicate File Finder
+Comment=Find duplicate files and folders with BLAKE3
+Exec=dupli-gui
+Icon=org.duplifinder.DuplicateFileFinder
+Terminal=false
+Categories=Utility;FileTools;
+StartupNotify=true
+StartupWMClass=dupli-gui

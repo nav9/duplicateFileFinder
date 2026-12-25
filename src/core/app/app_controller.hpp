@@ -11,7 +11,11 @@ namespace dupli {
 enum class Page {
     Home,
     DuplicateFiles,
+    DuplicateSearch,
+    DuplicateResults,
     UniqueSentences,
+    UniqueSentencesResults,
+    ImageDuplicates,
     Settings,
 };
 
@@ -49,13 +53,18 @@ public:
     // Throws std::invalid_argument when the page is not a valid Page value.
     void navigateTo(Page page);
     void openDuplicateFiles();
+    void openDuplicateSearch();
+    void openDuplicateResults();
     void openUniqueSentences();
+    void openUniqueSentencesResults();
+    void openImageDuplicates();
     void openSettings();
+    void goHome();
     void goBack();
 
     // Throws std::invalid_argument when the page is not a valid Page value.
     [[nodiscard]] static const PageInfo& infoFor(Page page);
-    [[nodiscard]] static const std::array<PageInfo, 4>& allPages() noexcept;
+    [[nodiscard]] static const std::array<PageInfo, 8>& allPages() noexcept;
 
 private:
     struct ObserverEntry final {
@@ -66,6 +75,7 @@ private:
     void notifyObservers(Page page);
 
     Page m_currentPage{Page::Home};
+    std::vector<Page> m_history;
     ObserverId m_nextObserverId{1};
     std::vector<ObserverEntry> m_observers;
 };

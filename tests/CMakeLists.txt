@@ -7,14 +7,31 @@ dff_enable_sanitizers(dupli_core_checked)
 
 add_executable(dupli_core_tests
     test_app_controller.cpp
+    test_blake3.cpp
+    test_deduplicator.cpp
+    test_file_preview.cpp
+    test_image_hash.cpp
+    test_image_scan.cpp
+    test_webp_conversion.cpp
+    test_file_transfer.cpp
     test_folder_selection.cpp
+    test_media.cpp
     test_rotating_file_logger.cpp
     test_safe_action.cpp
+    test_scanner.cpp
+    test_sentence_processor.cpp
+    test_settings.cpp
+    test_workspace.cpp
 )
 target_link_libraries(dupli_core_tests PRIVATE dupli_core_checked)
 target_include_directories(dupli_core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 dff_set_warnings(dupli_core_tests)
 dff_enable_sanitizers(dupli_core_tests)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Boost.Test headers are large. Without this flag GCC prints a
+    # variable-tracking size note and compiles the file a second time.
+    target_compile_options(dupli_core_tests PRIVATE -fno-var-tracking-assignments)
+endif()
 
 dff_configure_core(dupli_core_gui_checked)
 dff_enable_sanitizers(dupli_core_gui_checked)
@@ -26,6 +43,11 @@ target_link_libraries(dupli_gui_tests PRIVATE dupli_gui_checked)
 target_include_directories(dupli_gui_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 dff_set_warnings(dupli_gui_tests)
 dff_enable_sanitizers(dupli_gui_tests)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # The Boost.Test header is large. In Debug builds GCC otherwise prints a
+    # variable-tracking size note and recompiles the whole file without it.
+    target_compile_options(dupli_gui_tests PRIVATE -fno-var-tracking-assignments)
+endif()
 
 add_test(NAME dupli_core_tests COMMAND dupli_core_tests)
 add_test(NAME dupli_gui_tests
@@ -55,7 +77,10 @@ add_test(NAME dupli_app_smoke_test
 )
 set_tests_properties(dupli_app_smoke_test PROPERTIES
     LABELS "gui;smoke"
-    ENVIRONMENT "XDG_STATE_HOME=${CMAKE_BINARY_DIR}/test-state"
+    ENVIRONMENT
+        "XDG_STATE_HOME=${CMAKE_BINARY_DIR}/test-state"
+        "XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-state/data"
+        "XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-state/config"
     TIMEOUT 30
 )
 

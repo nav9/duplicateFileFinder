@@ -7,13 +7,21 @@
 namespace dupli {
 namespace {
 
-constexpr std::array<PageInfo, 4> kPages{{
+constexpr std::array<PageInfo, 8> kPages{{
     {Page::Home, "home", "Duplicate File Finder", "Choose what you want to do."},
     {Page::DuplicateFiles, "duplicate-files", "Find duplicate files",
      "Choose the folders to search for duplicate files."},
+    {Page::DuplicateSearch, "duplicate-search", "Duplicate search",
+     "Search progress for the selected folders."},
+    {Page::DuplicateResults, "duplicate-results", "Duplicate search results",
+     "Compare duplicate folders and files in columns."},
     {Page::UniqueSentences, "unique-sentences", "Find unique sentences",
-     "Unique sentence search will be added in a later step."},
-    {Page::Settings, "settings", "Settings", "Settings will be added in a later step."},
+     "Choose text files or paste text to collect unique sentences."},
+    {Page::UniqueSentencesResults, "unique-sentences-results", "Unique sentences",
+     "Unique sentences in order. Download them as a text file."},
+    {Page::ImageDuplicates, "image-duplicates", "Image perceptual duplicate finding",
+     "Find images and videos that look the same."},
+    {Page::Settings, "settings", "Settings", "Choose the application theme."},
 }};
 
 } // namespace
@@ -30,7 +38,7 @@ const PageInfo& AppController::currentPageInfo() const {
 }
 
 bool AppController::canGoBack() const noexcept {
-    return m_currentPage != Page::Home;
+    return !m_history.empty();
 }
 
 AppController::ObserverId AppController::addObserver(Observer observer) {
@@ -59,6 +67,11 @@ void AppController::navigateTo(Page page) {
         return;
     }
 
+    if (info.page == Page::Home) {
+        m_history.clear();
+    } else {
+        m_history.push_back(m_currentPage);
+    }
     m_currentPage = info.page;
     notifyObservers(m_currentPage);
 }
@@ -67,18 +80,45 @@ void AppController::openDuplicateFiles() {
     navigateTo(Page::DuplicateFiles);
 }
 
+void AppController::openDuplicateSearch() {
+    navigateTo(Page::DuplicateSearch);
+}
+
+void AppController::openDuplicateResults() {
+    navigateTo(Page::DuplicateResults);
+}
+
 void AppController::openUniqueSentences() {
     navigateTo(Page::UniqueSentences);
+}
+
+void AppController::openUniqueSentencesResults() {
+    navigateTo(Page::UniqueSentencesResults);
+}
+
+void AppController::openImageDuplicates() {
+    navigateTo(Page::ImageDuplicates);
 }
 
 void AppController::openSettings() {
     navigateTo(Page::Settings);
 }
 
+void AppController::goHome() {
+    navigateTo(Page::Home);
+}
+
 void AppController::goBack() {
-    if (canGoBack()) {
-        navigateTo(Page::Home);
+    if (m_history.empty()) {
+        return;
     }
+    const Page previous = m_history.back();
+    m_history.pop_back();
+    if (previous == m_currentPage) {
+        return;
+    }
+    m_currentPage = previous;
+    notifyObservers(m_currentPage);
 }
 
 const PageInfo& AppController::infoFor(Page page) {
@@ -89,7 +129,7 @@ const PageInfo& AppController::infoFor(Page page) {
     return kPages.at(index);
 }
 
-const std::array<PageInfo, 4>& AppController::allPages() noexcept {
+const std::array<PageInfo, 8>& AppController::allPages() noexcept {
     return kPages;
 }
 

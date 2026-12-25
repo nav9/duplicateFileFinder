@@ -112,12 +112,13 @@ class MenuTestCase(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_debug_configure_build_and_test_commands(self):
-        instance, runner = self.new_menu("debug")
+        runner = RecordingRunner(self.root, create_executable=True)
+        instance, _ = self.new_menu("debug", runner=runner)
         instance.build()
 
         build_dir = str(self.root / "build" / "debug")
-        self.assertEqual(len(runner.calls), 3)
-        configure, build, test = runner.calls
+        self.assertEqual(len(runner.calls), 4)
+        configure, build, test, run_app = runner.calls
 
         self.assertEqual(configure[:4], ["cmake", "-S", str(self.root), "-B"])
         self.assertEqual(configure[4], build_dir)
@@ -131,12 +132,15 @@ class MenuTestCase(unittest.TestCase):
 
         self.assertEqual(test[:4], ["ctest", "--test-dir", build_dir, "--output-on-failure"])
         self.assertEqual(test[-2:], ["-C", "Debug"])
+        self.assertEqual(run_app, [str(instance.executable_path())])
 
     def test_release_build_uses_release_folder_and_flags(self):
-        instance, runner = self.new_menu("release")
+        runner = RecordingRunner(self.root, create_executable=True)
+        instance, _ = self.new_menu("release", runner=runner)
         instance.build()
 
-        configure, build, test = runner.calls
+        configure, build, test = runner.calls[:3]
+        self.assertEqual(runner.calls[3], [str(instance.executable_path())])
         self.assertIn(str(self.root / "build" / "release"), configure)
         self.assertIn("-DCMAKE_BUILD_TYPE=Release", configure)
         self.assertIn("Release", build)
@@ -156,6 +160,14 @@ class MenuTestCase(unittest.TestCase):
         instance, _ = self.new_menu(runner=runner)
         instance.build()
         self.assertTrue(instance.executable_path().exists())
+        self.assertEqual(runner.calls[-1], [str(instance.executable_path())])
+
+    def test_build_stops_run_when_executable_is_missing(self):
+        instance, runner = self.new_menu()
+        with self.assertRaises(menu.MenuError) as context:
+            instance.build()
+        self.assertIn("executable was not found", str(context.exception))
+        self.assertEqual(len(runner.calls), 3)
 
     def test_clean_removes_only_selected_build_folder(self):
         debug_file = self.root / "build" / "debug" / "file.txt"
@@ -247,12 +259,27 @@ class MenuTestCase(unittest.TestCase):
         self.assertEqual(instance.build_type(), "release")
         self.assertEqual(menu.load_state(instance.state_path).build_type, "release")
 
+    def test_interactive_switch_line_shows_current_build_type(self):
+        for build_type, expected in (("debug", "Debug"), ("release", "Release")):
+            with self.subTest(build_type=build_type):
+                self.messages.clear()
+                instance, _ = self.new_menu(build_type)
+                with mock.patch("builtins.input", side_effect=["6"]):
+                    self.assertEqual(instance.interactive(), 0)
+                switch_lines = [
+                    message for message in self.messages
+                    if "Switch build type (debug <-> release)" in message
+                ]
+                self.assertEqual(len(switch_lines), 1)
+                self.assertIn(f"current: {expected}", switch_lines[0])
+
     def test_interactive_build_then_exit(self):
         runner = RecordingRunner(self.root, create_executable=True)
         instance, _ = self.new_menu(runner=runner)
         with mock.patch("builtins.input", side_effect=["1", "6"]):
             self.assertEqual(instance.interactive(), 0)
-        self.assertEqual(len(runner.calls), 3)
+        self.assertEqual(len(runner.calls), 4)
+        self.assertEqual(runner.calls[-1], [str(instance.executable_path())])
 
     def test_interactive_recovers_after_action_error(self):
         runner = RecordingRunner(self.root, fail_when=lambda command: command[0] == "cmake")

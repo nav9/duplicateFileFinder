@@ -13,7 +13,12 @@ namespace dupli::gui {
 
 #if DUPLI_GTKMM_MAJOR >= 4
 inline constexpr auto kAlignCenter = Gtk::Align::CENTER;
+inline constexpr auto kAlignStart = Gtk::Align::START;
+inline constexpr auto kAlignEnd = Gtk::Align::END;
+inline constexpr auto kAlignFill = Gtk::Align::FILL;
 inline constexpr auto kEllipsizeMiddle = Pango::EllipsizeMode::MIDDLE;
+inline constexpr auto kFileChooserOpen = Gtk::FileChooser::Action::OPEN;
+inline constexpr auto kFileChooserSave = Gtk::FileChooser::Action::SAVE;
 inline constexpr auto kFileChooserSelectFolder = Gtk::FileChooser::Action::SELECT_FOLDER;
 inline constexpr auto kJustifyCenter = Gtk::Justification::CENTER;
 inline constexpr auto kOrientationHorizontal = Gtk::Orientation::HORIZONTAL;
@@ -21,9 +26,15 @@ inline constexpr auto kOrientationVertical = Gtk::Orientation::VERTICAL;
 inline constexpr auto kPolicyAutomatic = Gtk::PolicyType::AUTOMATIC;
 inline constexpr auto kSelectionNone = Gtk::SelectionMode::NONE;
 inline constexpr auto kStackTransitionCrossfade = Gtk::StackTransitionType::CROSSFADE;
+inline constexpr auto kStackTransitionNone = Gtk::StackTransitionType::NONE;
 #else
 inline constexpr auto kAlignCenter = Gtk::ALIGN_CENTER;
+inline constexpr auto kAlignStart = Gtk::ALIGN_START;
+inline constexpr auto kAlignEnd = Gtk::ALIGN_END;
+inline constexpr auto kAlignFill = Gtk::ALIGN_FILL;
 inline constexpr auto kEllipsizeMiddle = Pango::ELLIPSIZE_MIDDLE;
+inline constexpr auto kFileChooserOpen = Gtk::FILE_CHOOSER_ACTION_OPEN;
+inline constexpr auto kFileChooserSave = Gtk::FILE_CHOOSER_ACTION_SAVE;
 inline constexpr auto kFileChooserSelectFolder = Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER;
 inline constexpr auto kJustifyCenter = Gtk::JUSTIFY_CENTER;
 inline constexpr auto kOrientationHorizontal = Gtk::ORIENTATION_HORIZONTAL;
@@ -31,6 +42,7 @@ inline constexpr auto kOrientationVertical = Gtk::ORIENTATION_VERTICAL;
 inline constexpr auto kPolicyAutomatic = Gtk::POLICY_AUTOMATIC;
 inline constexpr auto kSelectionNone = Gtk::SELECTION_NONE;
 inline constexpr auto kStackTransitionCrossfade = Gtk::STACK_TRANSITION_TYPE_CROSSFADE;
+inline constexpr auto kStackTransitionNone = Gtk::STACK_TRANSITION_TYPE_NONE;
 #endif
 
 // Creates a widget whose lifetime is controlled by its parent container.

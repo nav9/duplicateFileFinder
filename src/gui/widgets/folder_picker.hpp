@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -42,6 +43,16 @@ public:
     FolderSelection::AddSummary addFolders(
         const std::vector<std::filesystem::path>& folders, std::string_view source);
 
+    // Replaces the selected folders. Used when a saved workspace is restored.
+    // Returns false when one or more folders are no longer valid directories.
+    bool setFolders(const std::vector<std::filesystem::path>& folders);
+
+    // Called after the selected folders change (add, remove or restore).
+    void setOnSelectionChanged(std::function<void()> handler);
+
+    // Changes the title and the description text of the picker section.
+    void setTexts(const std::string& title, const std::string& description);
+
 private:
     friend struct dupli::FolderPickerTestAccess;
 
@@ -61,6 +72,7 @@ private:
     FolderSelection::AddSummary handleIncomingFolders(
         const std::vector<std::filesystem::path>& folders, std::string_view source,
         std::size_t invalidItems);
+    void notifySelectionChanged();
     void refreshFolderList();
     void scheduleListRefresh();
     void updateEmptyState();
@@ -81,7 +93,11 @@ private:
     Gtk::Window& m_parent;
     FolderSelection& m_selection;
     RotatingFileLogger& m_logger;
+    std::function<void()> m_onSelectionChanged;
     std::vector<FolderRow> m_rows;
+    // Last folder chosen by the user. The next browse dialog opens in its
+    // parent folder.
+    std::filesystem::path m_lastFolder;
 
 #if DUPLI_GTKMM_MAJOR >= 4
     Glib::RefPtr<Gtk::DropTarget> m_dropTarget;

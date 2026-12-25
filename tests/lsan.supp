@@ -6,3 +6,8 @@
 # Fontconfig keeps its parsed font cache for the lifetime of the process.
 # GTK creates this cache during Gtk::Main / Gtk::init and never frees it.
 leak:libfontconfig.so
+
+# GStreamer/GLib (loaded through OpenCV videoio) allocates one 16 KiB type
+# table in a library constructor during process start. The allocation stack
+# contains only libglib and the dynamic loader (call_init), never project code.
+leak:libglib-2.0.so

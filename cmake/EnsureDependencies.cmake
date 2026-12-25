@@ -89,6 +89,42 @@ function(dff_detect_gtkmm out_found out_pc out_version)
     set(${out_version} "${_version}" PARENT_SCOPE)
 endfunction()
 
+function(dff_detect_opencv out_found out_pc out_version)
+    set(_found FALSE)
+    set(_pc "")
+    set(_version "")
+
+    if(PKG_CONFIG_EXECUTABLE)
+        foreach(_candidate IN ITEMS opencv4 opencv)
+            execute_process(
+                COMMAND "${PKG_CONFIG_EXECUTABLE}" --exists "${_candidate}"
+                RESULT_VARIABLE _result
+                OUTPUT_QUIET
+                ERROR_QUIET
+            )
+            if(_result EQUAL 0)
+                execute_process(
+                    COMMAND "${PKG_CONFIG_EXECUTABLE}" --modversion "${_candidate}"
+                    RESULT_VARIABLE _version_result
+                    OUTPUT_VARIABLE _detected_version
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET
+                )
+                if(_version_result EQUAL 0)
+                    set(_found TRUE)
+                    set(_pc "${_candidate}")
+                    set(_version "${_detected_version}")
+                    break()
+                endif()
+            endif()
+        endforeach()
+    endif()
+
+    set(${out_found} "${_found}" PARENT_SCOPE)
+    set(${out_pc} "${_pc}" PARENT_SCOPE)
+    set(${out_version} "${_version}" PARENT_SCOPE)
+endfunction()
+
 function(dff_detect_boost out_found)
     unset(DFF_BOOST_INCLUDE_DIR CACHE)
     # In script mode CMake has no project() and does not search the usual
@@ -210,10 +246,12 @@ endfunction()
 dff_find_pkg_config()
 dff_detect_gtkmm(GTKMM_FOUND GTKMM_PC GTKMM_VERSION)
 dff_detect_boost(BOOST_FOUND)
+dff_detect_opencv(OPENCV_FOUND OPENCV_PC OPENCV_VERSION)
 
 if(DFF_DEPS_FORCE_MISSING)
     set(GTKMM_FOUND FALSE)
     set(BOOST_FOUND FALSE)
+    set(OPENCV_FOUND FALSE)
 endif()
 
 set(MISSING "")
@@ -230,9 +268,12 @@ endif()
 if(NOT BOOST_FOUND)
     list(APPEND MISSING "Boost headers (boost/version.hpp)")
 endif()
+if(NOT OPENCV_FOUND)
+    list(APPEND MISSING "OpenCV 4 development files (opencv4)")
+endif()
 
 if(MISSING STREQUAL "")
-    message(STATUS "Dependencies ready: ${GTKMM_PC} ${GTKMM_VERSION}; Boost headers")
+    message(STATUS "Dependencies ready: ${GTKMM_PC} ${GTKMM_VERSION}; Boost headers; ${OPENCV_PC} ${OPENCV_VERSION}")
     return()
 endif()
 
@@ -277,7 +318,7 @@ if(APT_GET_EXECUTABLE)
         endif()
     endif()
 
-    set(_manual "sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libboost-dev ${_gtkmm_pkg}")
+    set(_manual "sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libboost-dev libopencv-dev ${_gtkmm_pkg}")
     dff_require_privilege(_priv_kind _priv_prefix "${_manual}")
 
     # pkexec and sudo run cmake -E env so apt never waits for an interactive prompt.
@@ -289,7 +330,7 @@ if(APT_GET_EXECUTABLE)
 
     dff_run_checked(${_apt_prefix} "${APT_GET_EXECUTABLE}" update)
     dff_run_checked(${_apt_prefix} "${APT_GET_EXECUTABLE}" install -y --no-install-recommends
-        build-essential pkg-config libboost-dev ${_gtkmm_pkg}
+        build-essential pkg-config libboost-dev libopencv-dev ${_gtkmm_pkg}
     )
 
 elseif(BREW_EXECUTABLE)
@@ -307,7 +348,7 @@ elseif(BREW_EXECUTABLE)
             set(_gtkmm_formula "gtkmm4")
         endif()
     endif()
-    dff_run_checked("${BREW_EXECUTABLE}" install pkg-config boost ${_gtkmm_formula})
+    dff_run_checked("${BREW_EXECUTABLE}" install pkg-config boost opencv ${_gtkmm_formula})
 
 elseif(DNF_EXECUTABLE)
     set(_gtkmm_pkg "gtkmm3.0-devel")
@@ -325,10 +366,10 @@ elseif(DNF_EXECUTABLE)
         endif()
     endif()
 
-    set(_manual "sudo dnf install -y gcc-c++ make pkgconf-pkg-config boost-devel ${_gtkmm_pkg}")
+    set(_manual "sudo dnf install -y gcc-c++ make pkgconf-pkg-config boost-devel opencv-devel ${_gtkmm_pkg}")
     dff_require_privilege(_priv_kind _priv_prefix "${_manual}")
     dff_run_checked(${_priv_prefix} "${DNF_EXECUTABLE}" install -y
-        gcc-c++ make pkgconf-pkg-config boost-devel ${_gtkmm_pkg}
+        gcc-c++ make pkgconf-pkg-config boost-devel opencv-devel ${_gtkmm_pkg}
     )
 
 elseif(PACMAN_EXECUTABLE)
@@ -347,10 +388,10 @@ elseif(PACMAN_EXECUTABLE)
         endif()
     endif()
 
-    set(_manual "sudo pacman -S --needed --noconfirm base-devel pkgconf boost ${_gtkmm_pkg}")
+    set(_manual "sudo pacman -S --needed --noconfirm base-devel pkgconf boost opencv ${_gtkmm_pkg}")
     dff_require_privilege(_priv_kind _priv_prefix "${_manual}")
     dff_run_checked(${_priv_prefix} "${PACMAN_EXECUTABLE}" -S --needed --noconfirm
-        base-devel pkgconf boost ${_gtkmm_pkg}
+        base-devel pkgconf boost opencv ${_gtkmm_pkg}
     )
 
 elseif(ZYPPER_EXECUTABLE)
@@ -369,10 +410,10 @@ elseif(ZYPPER_EXECUTABLE)
         endif()
     endif()
 
-    set(_manual "sudo zypper --non-interactive install gcc-c++ make pkg-config boost-devel ${_gtkmm_pkg}")
+    set(_manual "sudo zypper --non-interactive install gcc-c++ make pkg-config boost-devel opencv-devel ${_gtkmm_pkg}")
     dff_require_privilege(_priv_kind _priv_prefix "${_manual}")
     dff_run_checked(${_priv_prefix} "${ZYPPER_EXECUTABLE}" --non-interactive install
-        gcc-c++ make pkg-config boost-devel ${_gtkmm_pkg}
+        gcc-c++ make pkg-config boost-devel opencv-devel ${_gtkmm_pkg}
     )
 
 elseif(APK_EXECUTABLE)
@@ -391,10 +432,10 @@ elseif(APK_EXECUTABLE)
         endif()
     endif()
 
-    set(_manual "sudo apk add --no-cache build-base pkgconf boost-dev ${_gtkmm_pkg}")
+    set(_manual "sudo apk add --no-cache build-base pkgconf boost-dev opencv-dev ${_gtkmm_pkg}")
     dff_require_privilege(_priv_kind _priv_prefix "${_manual}")
     dff_run_checked(${_priv_prefix} "${APK_EXECUTABLE}" add --no-cache
-        build-base pkgconf boost-dev ${_gtkmm_pkg}
+        build-base pkgconf boost-dev opencv-dev ${_gtkmm_pkg}
     )
 
 else()
@@ -405,6 +446,7 @@ else()
         "  - pkg-config\n"
         "  - gtkmm 4 development files (preferred) or gtkmm 3 development files\n"
         "  - Boost development headers (Boost.Test included variant)\n"
+        "  - OpenCV 4 development files (core, imgproc, imgcodecs, videoio)\n"
         "  - a C++17 compiler and CMake\n"
         "On Windows, use MSYS2 or vcpkg and pass their prefix with CMAKE_PREFIX_PATH."
     )
@@ -423,13 +465,14 @@ message(STATUS "Package installation finished. Verifying dependencies...")
 dff_find_pkg_config()
 dff_detect_gtkmm(GTKMM_FOUND GTKMM_PC GTKMM_VERSION)
 dff_detect_boost(BOOST_FOUND)
+dff_detect_opencv(OPENCV_FOUND OPENCV_PC OPENCV_VERSION)
 
-if(NOT GTKMM_FOUND OR NOT BOOST_FOUND)
+if(NOT GTKMM_FOUND OR NOT BOOST_FOUND OR NOT OPENCV_FOUND)
     message(FATAL_ERROR
-        "The package manager finished, but gtkmm or Boost is still missing.\n"
+        "The package manager finished, but gtkmm, Boost or OpenCV is still missing.\n"
         "Retry with -DDFF_GTKMM_PREFERENCE=3 if gtkmm 4 is not available for "
         "this distribution, or install the packages manually."
     )
 endif()
 
-message(STATUS "Dependencies ready: ${GTKMM_PC} ${GTKMM_VERSION}; Boost headers")
+message(STATUS "Dependencies ready: ${GTKMM_PC} ${GTKMM_VERSION}; Boost headers; ${OPENCV_PC} ${OPENCV_VERSION}")

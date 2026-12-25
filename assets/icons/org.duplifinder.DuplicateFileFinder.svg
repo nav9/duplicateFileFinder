@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Duplicate File Finder">
+  <defs>
+    <linearGradient id="background" x1="40" y1="24" x2="216" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="0.55" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="128" y1="8" x2="128" y2="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="backPage" x1="98" y1="34" x2="206" y2="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E0F2FE"/>
+      <stop offset="1" stop-color="#93C5FD"/>
+    </linearGradient>
+    <linearGradient id="frontPage" x1="64" y1="56" x2="166" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <linearGradient id="badgeFill" x1="156" y1="152" x2="216" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded square background -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#background)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#sheen)"/>
+  <rect x="9" y="9" width="238" height="238" rx="53" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+
+  <!-- Back document (the duplicate copy) -->
+  <rect x="102" y="39" width="110" height="140" rx="14" fill="#0B1B3A" fill-opacity="0.22"/>
+  <rect x="100" y="32" width="110" height="140" rx="14" fill="url(#backPage)"/>
+  <rect x="118" y="58" width="70" height="10" rx="5" fill="#3B82F6" fill-opacity="0.38"/>
+  <rect x="118" y="80" width="70" height="10" rx="5" fill="#3B82F6" fill-opacity="0.38"/>
+  <rect x="118" y="102" width="48" height="10" rx="5" fill="#3B82F6" fill-opacity="0.30"/>
+
+  <!-- Front document with folded corner -->
+  <path d="M74 54 H142 L172 84 V188 A14 14 0 0 1 158 202 H74 A14 14 0 0 1 60 188 V68 A14 14 0 0 1 74 54 Z" fill="#0B1B3A" fill-opacity="0.28"/>
+  <path d="M74 48 H142 L172 78 V182 A14 14 0 0 1 158 196 H74 A14 14 0 0 1 60 182 V62 A14 14 0 0 1 74 48 Z" fill="url(#frontPage)"/>
+  <path d="M142 48 L172 78 H156 A14 14 0 0 1 142 64 Z" fill="#93C5FD"/>
+  <rect x="80" y="98" width="64" height="11" rx="5.5" fill="#2563EB"/>
+  <rect x="80" y="122" width="64" height="11" rx="5.5" fill="#2563EB"/>
+  <rect x="80" y="146" width="42" height="11" rx="5.5" fill="#60A5FA"/>
+
+  <!-- Match badge with an equals sign -->
+  <circle cx="186" cy="191" r="38" fill="#062B2A" fill-opacity="0.32"/>
+  <circle cx="186" cy="186" r="38" fill="#F8FAFC"/>
+  <circle cx="186" cy="186" r="31" fill="url(#badgeFill)"/>
+  <rect x="168" y="173" width="36" height="8" rx="4" fill="#FFFFFF"/>
+  <rect x="168" y="191" width="36" height="8" rx="4" fill="#FFFFFF"/>
+</svg>

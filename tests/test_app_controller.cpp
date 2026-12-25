@@ -18,8 +18,16 @@ std::ostream& operator<<(std::ostream& output, Page page) {
         return output << "Home";
     case Page::DuplicateFiles:
         return output << "DuplicateFiles";
+    case Page::DuplicateSearch:
+        return output << "DuplicateSearch";
+    case Page::DuplicateResults:
+        return output << "DuplicateResults";
     case Page::UniqueSentences:
         return output << "UniqueSentences";
+    case Page::UniqueSentencesResults:
+        return output << "UniqueSentencesResults";
+    case Page::ImageDuplicates:
+        return output << "ImageDuplicates";
     case Page::Settings:
         return output << "Settings";
     }
@@ -48,7 +56,7 @@ BOOST_AUTO_TEST_CASE(initial_state_is_home) {
 
 BOOST_AUTO_TEST_CASE(all_pages_have_stable_ids_and_titles) {
     const auto& pages = AppController::allPages();
-    BOOST_REQUIRE_EQUAL(pages.size(), 4U);
+    BOOST_REQUIRE_EQUAL(pages.size(), 8U);
 
     BOOST_CHECK(pages[0].page == Page::Home);
     BOOST_CHECK_EQUAL(text(pages[0].id), "home");
@@ -57,13 +65,29 @@ BOOST_AUTO_TEST_CASE(all_pages_have_stable_ids_and_titles) {
     BOOST_CHECK_EQUAL(text(pages[1].id), "duplicate-files");
     BOOST_CHECK_EQUAL(text(pages[1].title), "Find duplicate files");
 
-    BOOST_CHECK(pages[2].page == Page::UniqueSentences);
-    BOOST_CHECK_EQUAL(text(pages[2].id), "unique-sentences");
-    BOOST_CHECK_EQUAL(text(pages[2].title), "Find unique sentences");
+    BOOST_CHECK(pages[2].page == Page::DuplicateSearch);
+    BOOST_CHECK_EQUAL(text(pages[2].id), "duplicate-search");
+    BOOST_CHECK_EQUAL(text(pages[2].title), "Duplicate search");
 
-    BOOST_CHECK(pages[3].page == Page::Settings);
-    BOOST_CHECK_EQUAL(text(pages[3].id), "settings");
-    BOOST_CHECK_EQUAL(text(pages[3].title), "Settings");
+    BOOST_CHECK(pages[3].page == Page::DuplicateResults);
+    BOOST_CHECK_EQUAL(text(pages[3].id), "duplicate-results");
+    BOOST_CHECK_EQUAL(text(pages[3].title), "Duplicate search results");
+
+    BOOST_CHECK(pages[4].page == Page::UniqueSentences);
+    BOOST_CHECK_EQUAL(text(pages[4].id), "unique-sentences");
+    BOOST_CHECK_EQUAL(text(pages[4].title), "Find unique sentences");
+
+    BOOST_CHECK(pages[5].page == Page::UniqueSentencesResults);
+    BOOST_CHECK_EQUAL(text(pages[5].id), "unique-sentences-results");
+    BOOST_CHECK_EQUAL(text(pages[5].title), "Unique sentences");
+
+    BOOST_CHECK(pages[6].page == Page::ImageDuplicates);
+    BOOST_CHECK_EQUAL(text(pages[6].id), "image-duplicates");
+    BOOST_CHECK_EQUAL(text(pages[6].title), "Image perceptual duplicate finding");
+
+    BOOST_CHECK(pages[7].page == Page::Settings);
+    BOOST_CHECK_EQUAL(text(pages[7].id), "settings");
+    BOOST_CHECK_EQUAL(text(pages[7].title), "Settings");
 
     for (const PageInfo& info : pages) {
         BOOST_CHECK(!info.description.empty());
@@ -83,6 +107,43 @@ BOOST_AUTO_TEST_CASE(open_duplicate_files_page) {
                       "Choose the folders to search for duplicate files.");
 }
 
+BOOST_AUTO_TEST_CASE(open_duplicate_search_page_and_go_back_between_duplicate_screens) {
+    AppController controller;
+    controller.openDuplicateFiles();
+    controller.openDuplicateSearch();
+
+    BOOST_CHECK(controller.currentPage() == Page::DuplicateSearch);
+    BOOST_CHECK(controller.canGoBack());
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title), "Duplicate search");
+
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::DuplicateFiles);
+    BOOST_CHECK(controller.canGoBack());
+
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::Home);
+    BOOST_CHECK(!controller.canGoBack());
+}
+
+BOOST_AUTO_TEST_CASE(open_duplicate_results_page_and_go_back_to_search) {
+    AppController controller;
+    controller.openDuplicateFiles();
+    controller.openDuplicateSearch();
+    controller.openDuplicateResults();
+
+    BOOST_CHECK(controller.currentPage() == Page::DuplicateResults);
+    BOOST_CHECK(controller.canGoBack());
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title), "Duplicate search results");
+
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::DuplicateSearch);
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::DuplicateFiles);
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::Home);
+    BOOST_CHECK(!controller.canGoBack());
+}
+
 BOOST_AUTO_TEST_CASE(open_unique_sentences_page) {
     AppController controller;
     controller.openUniqueSentences();
@@ -90,8 +151,29 @@ BOOST_AUTO_TEST_CASE(open_unique_sentences_page) {
     BOOST_CHECK(controller.currentPage() == Page::UniqueSentences);
     BOOST_CHECK(controller.canGoBack());
     BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title), "Find unique sentences");
-    BOOST_CHECK(controller.currentPageInfo().description.find("later step") !=
+    BOOST_CHECK(controller.currentPageInfo().description.find("text files") !=
                 std::string_view::npos);
+
+    controller.openUniqueSentencesResults();
+    BOOST_CHECK(controller.currentPage() == Page::UniqueSentencesResults);
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title), "Unique sentences");
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::UniqueSentences);
+    controller.goBack();
+    BOOST_CHECK(controller.currentPage() == Page::Home);
+    BOOST_CHECK(!controller.canGoBack());
+}
+
+BOOST_AUTO_TEST_CASE(open_image_duplicates_page) {
+    AppController controller;
+    controller.openImageDuplicates();
+
+    BOOST_CHECK(controller.currentPage() == Page::ImageDuplicates);
+    BOOST_CHECK(controller.canGoBack());
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title),
+                      "Image perceptual duplicate finding");
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().description),
+                      "Find images and videos that look the same.");
 }
 
 BOOST_AUTO_TEST_CASE(open_settings_page) {
@@ -101,14 +183,30 @@ BOOST_AUTO_TEST_CASE(open_settings_page) {
     BOOST_CHECK(controller.currentPage() == Page::Settings);
     BOOST_CHECK(controller.canGoBack());
     BOOST_CHECK_EQUAL(text(controller.currentPageInfo().title), "Settings");
-    BOOST_CHECK(controller.currentPageInfo().description.find("later step") !=
-                std::string_view::npos);
+    BOOST_CHECK_EQUAL(text(controller.currentPageInfo().description),
+                      "Choose the application theme.");
+}
+
+BOOST_AUTO_TEST_CASE(go_home_returns_to_home_from_every_page) {
+    AppController controller;
+
+    for (const Page page : {Page::DuplicateFiles, Page::DuplicateSearch, Page::DuplicateResults,
+                            Page::UniqueSentences, Page::UniqueSentencesResults,
+                            Page::ImageDuplicates, Page::Settings}) {
+        controller.navigateTo(page);
+        BOOST_REQUIRE(controller.currentPage() == page);
+        controller.goHome();
+        BOOST_CHECK(controller.currentPage() == Page::Home);
+        BOOST_CHECK(!controller.canGoBack());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(go_back_returns_home_from_every_page) {
     AppController controller;
 
-    for (const Page page : {Page::DuplicateFiles, Page::UniqueSentences, Page::Settings}) {
+    for (const Page page : {Page::DuplicateFiles, Page::DuplicateSearch, Page::DuplicateResults,
+                            Page::UniqueSentences, Page::UniqueSentencesResults,
+                            Page::ImageDuplicates, Page::Settings}) {
         controller.navigateTo(page);
         BOOST_REQUIRE(controller.currentPage() == page);
         BOOST_REQUIRE(controller.canGoBack());
@@ -142,11 +240,12 @@ BOOST_AUTO_TEST_CASE(observer_receives_page_changes_once) {
     controller.openDuplicateFiles();
     controller.openDuplicateFiles(); // Already open: no second notification.
     controller.openUniqueSentences();
+    controller.openImageDuplicates();
     controller.openSettings();
-    controller.goBack();
+    controller.goHome();
 
-    const std::vector<Page> expected{Page::DuplicateFiles, Page::UniqueSentences, Page::Settings,
-                                     Page::Home};
+    const std::vector<Page> expected{Page::DuplicateFiles, Page::UniqueSentences,
+                                     Page::ImageDuplicates, Page::Settings, Page::Home};
     BOOST_CHECK_EQUAL_COLLECTIONS(visited.begin(), visited.end(), expected.begin(), expected.end());
     BOOST_CHECK_EQUAL_COLLECTIONS(secondObserver.begin(), secondObserver.end(), expected.begin(),
                                   expected.end());

@@ -11,6 +11,8 @@
 
 #include "core/app/app_controller.hpp"
 #include "core/logging/rotating_file_logger.hpp"
+#include "core/settings/app_settings.hpp"
+#include "core/workspace/workspace.hpp"
 #include "gui/main_window.hpp"
 #include "gui/theme.hpp"
 
@@ -135,6 +137,8 @@ int main(int argc, char* argv[]) {
         logger->info(std::string("Starting ") + kApplicationName + " " + DFF_VERSION);
 
         dupli::AppController controller;
+        dupli::WorkspaceStore workspaces(dupli::WorkspaceStore::defaultRoot());
+        dupli::AppSettings settings(workspaces.root().parent_path() / "settings.conf");
         std::unique_ptr<dupli::MainWindow> window;
 
         // All dupli-gui options were consumed by parseCommandLine(). Pass only
@@ -152,8 +156,9 @@ int main(int argc, char* argv[]) {
 
         application->signal_activate().connect([&] {
             try {
-                dupli::gui::applyTheme();
-                window = std::make_unique<dupli::MainWindow>(controller, *logger);
+                dupli::gui::applyTheme(settings.theme());
+                window = std::make_unique<dupli::MainWindow>(controller, *logger, workspaces,
+                                                             settings);
                 application->add_window(*window);
                 window->showWindow();
                 logger->info("Main window is ready");

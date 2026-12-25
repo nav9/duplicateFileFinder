@@ -31,10 +31,10 @@ void appendToBox(Gtk::Box& box, Gtk::Widget& child, bool expand) {
 }
 
 void applyPageMargins(Gtk::Widget& widget) {
-    widget.set_margin_start(32);
-    widget.set_margin_end(32);
-    widget.set_margin_top(28);
-    widget.set_margin_bottom(28);
+    widget.set_margin_start(16);
+    widget.set_margin_end(16);
+    widget.set_margin_top(12);
+    widget.set_margin_bottom(12);
 }
 
 void applyCenteredPageLayout(Gtk::Widget& widget) {

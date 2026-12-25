@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     actions.add_argument(
         "--build",
         action="store_true",
-        help="configure, build, then run all tests and memory-leak checks for the current build type",
+        help="configure, build, run all tests and memory-leak checks, then start the application",
     )
     actions.add_argument(
         "--clean",
@@ -261,8 +261,8 @@ class Menu:
     # Actions
     # ------------------------------------------------------------------
 
-    def build(self) -> None:
-        """Configure, build, and run tests plus memory-leak checks."""
+    def build(self, run_after_build: bool = True) -> None:
+        """Configure, build, run tests plus memory-leak checks, then run the app."""
         self._require_tool("cmake")
         self._require_tool("ctest")
 
@@ -283,6 +283,12 @@ class Menu:
             f"Build, tests and memory-leak checks passed ({self.build_type()}, "
             f"{self.cmake_build_type()})."
         )
+        if run_after_build:
+            if not self.executable_path().exists():
+                raise MenuError(
+                    f"Build finished, but the executable was not found: '{self.executable_path()}'"
+                )
+            self.run()
 
     def clean(self) -> bool:
         """Remove the selected build folder. Returns True when something was removed."""
@@ -317,7 +323,7 @@ class Menu:
         executable = self.executable_path()
         if not executable.exists():
             self.say(f"Executable not found. Building {self.build_type()} first...")
-            self.build()
+            self.build(run_after_build=False)
 
         command = [str(executable), *(extra_args or ())]
         self.say(f"Running {cmd_text(command)}")
@@ -327,7 +333,7 @@ class Menu:
         """Install the application. Build it first when the executable is missing."""
         if not self.executable_path().exists():
             self.say(f"Executable not found. Building {self.build_type()} first...")
-            self.build()
+            self.build(run_after_build=False)
 
         command = self.install_command(prefix)
         self._run(command)
@@ -368,11 +374,14 @@ class Menu:
             self.say(
                 f"Current build type: {self.build_type()} ({self.cmake_build_type()})"
             )
-            self.say("  1. Build    (compile, run tests and check for memory leaks)")
+            self.say("  1. Build    (compile, run tests, then start dupli-gui)")
             self.say(f"  2. Clean    (remove the {self.build_type()} build folder)")
             self.say(f"  3. Run      (start dupli-gui in {self.build_type()} mode)")
             self.say("  4. Install  (copy dupli-gui to an install prefix)")
-            self.say("  5. Switch build type (debug <-> release)")
+            self.say(
+                "  5. Switch build type (debug <-> release) "
+                f"- current: {self.cmake_build_type()}"
+            )
             self.say("  6. Exit")
 
             try:

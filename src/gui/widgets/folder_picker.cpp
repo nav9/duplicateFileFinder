@@ -10,6 +10,7 @@
 
 #if DUPLI_GTKMM_MAJOR >= 4
 #include <gdk/gdk.h>
+#include <giomm/file.h>
 #endif
 
 namespace dupli::gui {
@@ -35,10 +36,10 @@ FolderPicker::FolderPicker(Gtk::Window& parent, FolderSelection& selection,
                            RotatingFileLogger& logger)
     : m_parent(parent), m_selection(selection), m_logger(logger) {
     set_orientation(kOrientationVertical);
-    set_spacing(14);
+    set_spacing(8);
     applyPageMargins(*this);
     set_hexpand(true);
-    set_vexpand(true);
+    set_vexpand(false);
 
     buildLayout();
     configureDragAndDrop();
@@ -68,20 +69,20 @@ void FolderPicker::buildLayout() {
     // Drop area. Browse lives inside it so both input methods are in one place.
     addCssClass(m_dropArea, "drop-zone");
     m_dropArea.set_hexpand(true);
-    m_dropArea.set_size_request(-1, 168);
+    m_dropArea.set_size_request(-1, 96);
 #if DUPLI_GTKMM_MAJOR < 4
     m_dropArea.set_visible_window(true);
     m_dropArea.set_above_child(false);
 #endif
 
     m_dropContent.set_orientation(kOrientationVertical);
-    m_dropContent.set_spacing(8);
+    m_dropContent.set_spacing(4);
     m_dropContent.set_halign(kAlignCenter);
     m_dropContent.set_valign(kAlignCenter);
-    m_dropContent.set_margin_start(16);
-    m_dropContent.set_margin_end(16);
-    m_dropContent.set_margin_top(14);
-    m_dropContent.set_margin_bottom(14);
+    m_dropContent.set_margin_start(10);
+    m_dropContent.set_margin_end(10);
+    m_dropContent.set_margin_top(8);
+    m_dropContent.set_margin_bottom(8);
 
     m_dropTitle.set_text("Drop folders here");
     m_dropTitle.set_halign(kAlignCenter);
@@ -96,7 +97,7 @@ void FolderPicker::buildLayout() {
 
     m_browseButton.set_label("Browse folders...");
     m_browseButton.set_halign(kAlignCenter);
-    m_browseButton.set_size_request(210, 42);
+    m_browseButton.set_size_request(150, 28);
     addCssClass(m_browseButton, "browse-button");
     m_browseButton.signal_clicked().connect([this] {
         runSafely("open folder browser", m_logger, [this] { openFolderDialog(); });
@@ -125,7 +126,7 @@ void FolderPicker::buildLayout() {
 
     m_folderList.set_selection_mode(kSelectionNone);
     m_folderList.set_hexpand(true);
-    m_folderList.set_vexpand(true);
+    m_folderList.set_vexpand(false);
     addCssClass(m_folderList, "folder-list");
 #if DUPLI_GTKMM_MAJOR >= 4
     m_folderScroll.set_child(m_folderList);
@@ -134,10 +135,12 @@ void FolderPicker::buildLayout() {
 #endif
     m_folderScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
     m_folderScroll.set_hexpand(true);
-    m_folderScroll.set_vexpand(true);
-    m_folderScroll.set_min_content_height(140);
+    // The selected folders area is only as tall as the folder rows need.
+    m_folderScroll.set_vexpand(false);
+    m_folderScroll.set_min_content_height(0);
+    m_folderScroll.set_max_content_height(180);
     setInitiallyHidden(m_folderScroll);
-    appendToBox(*this, m_folderScroll, true);
+    appendToBox(*this, m_folderScroll, false);
 
     m_feedbackLabel.set_xalign(0.0F);
     m_feedbackLabel.set_line_wrap(true);
@@ -178,13 +181,54 @@ FolderSelection::AddSummary FolderPicker::addFolders(
     return handleIncomingFolders(folders, source, 0U);
 }
 
+void FolderPicker::setTexts(const std::string& title, const std::string& description) {
+    m_pageTitle.set_text(title);
+    m_pageDescription.set_text(description);
+}
+
+bool FolderPicker::setFolders(const std::vector<std::filesystem::path>& folders) {
+    m_selection.clear();
+    const FolderSelection::AddSummary summary = m_selection.addMany(folders);
+    if (!m_selection.empty()) {
+        m_lastFolder = m_selection.folders().back();
+    }
+    refreshFolderList();
+    if (folders.empty()) {
+        m_feedbackLabel.set_visible(false);
+    } else if (summary.rejected > 0U || summary.alreadySelected > 0U) {
+        showFeedback(formatSummary(summary, 0U));
+    } else {
+        showFeedback("Restored " + pluralCount(m_selection.size(), "folder", "folders") + ".");
+    }
+    notifySelectionChanged();
+    return summary.rejected == 0U;
+}
+
+void FolderPicker::setOnSelectionChanged(std::function<void()> handler) {
+    m_onSelectionChanged = std::move(handler);
+}
+
+void FolderPicker::notifySelectionChanged() {
+    if (m_onSelectionChanged) {
+        m_onSelectionChanged();
+    }
+}
+
 FolderSelection::AddSummary FolderPicker::handleIncomingFolders(
     const std::vector<std::filesystem::path>& folders, std::string_view source,
     std::size_t invalidItems) {
+    for (const std::filesystem::path& folder : folders) {
+        std::error_code error;
+        if (std::filesystem::is_directory(folder, error) && !error) {
+            const std::filesystem::path canonical = std::filesystem::weakly_canonical(folder, error);
+            m_lastFolder = (error || canonical.empty()) ? folder : canonical;
+        }
+    }
     const FolderSelection::AddSummary summary = m_selection.addMany(folders);
 
     if (summary.added > 0U) {
         refreshFolderList();
+        notifySelectionChanged();
     }
 
     m_logger.info("Folder selection (" + std::string(source) + "): added " +
@@ -210,11 +254,11 @@ void FolderPicker::refreshFolderList() {
 
         auto& content = makeManaged<Gtk::Box>();
         content.set_orientation(kOrientationHorizontal);
-        content.set_spacing(12);
-        content.set_margin_start(12);
-        content.set_margin_end(12);
-        content.set_margin_top(8);
-        content.set_margin_bottom(8);
+        content.set_spacing(8);
+        content.set_margin_start(8);
+        content.set_margin_end(8);
+        content.set_margin_top(4);
+        content.set_margin_bottom(4);
 
         auto& label = makeManaged<Gtk::Label>();
         const std::string display = displayFolder(folder);
@@ -260,6 +304,7 @@ void FolderPicker::onRemoveClicked(const std::filesystem::path& folder) {
 
     m_logger.info("Removed folder from the search list: " + folder.string());
     showFeedback("Removed 1 folder.");
+    notifySelectionChanged();
     scheduleListRefresh();
 }
 
@@ -326,6 +371,17 @@ void FolderPicker::openFolderDialog() {
     m_dialog->set_default_response(Gtk::RESPONSE_ACCEPT);
     m_dialog->signal_response().connect(
         [this](int responseId) { onFolderDialogResponse(responseId); });
+    if (!m_lastFolder.empty()) {
+        const std::filesystem::path parent = m_lastFolder.parent_path();
+        std::error_code error;
+        if (!parent.empty() && std::filesystem::is_directory(parent, error) && !error) {
+#if DUPLI_GTKMM_MAJOR >= 4
+            m_dialog->set_current_folder(Gio::File::create_for_path(parent.string()));
+#else
+            m_dialog->set_current_folder(parent.string());
+#endif
+        }
+    }
 
     m_logger.info("Folder browser opened");
     showDialog(*m_dialog);

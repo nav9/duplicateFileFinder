@@ -1,30 +1,83 @@
 # Duplicate File Finder
 
-A cross-platform C++17 desktop application scaffold with a gtkmm GUI. It is
-designed for Linux first, and the source and CMake files also support other
-platforms where gtkmm, Boost and a C++17 compiler are available.
+A C++17 desktop application with a gtkmm GUI for Linux (with source support
+for other platforms where gtkmm, Boost and OpenCV are available). It stores its
+working state in workspaces in the user data folder of the operating system.
 
-The application contains the project foundation and the folder selection step
-for duplicate-file search:
+Current features:
 
-- A resizable main window with three choices on the home page:
-  - **Find duplicate files**
-  - **Find unique sentences**
+- **Dark theme by default.** Settings has a **Dark theme / Light theme** switch.
+  The choice is saved and applied again on the next start.
+- **Main screen** shows:
+  - saved workspaces with name, type, creation time, last-used time, status and
+    scan counts, each with **Continue**, **Rename**, **Delete**
+  - **Find duplicate files** (duplicate finding workspace)
+  - **Find unique sentences** (unique sentence workspace; search placeholder)
+  - **Image perceptual duplicate finding** (image duplicate workspace; search
+    placeholder with an OpenCV image/video preview)
   - **Settings**
-- The **Find duplicate files** page lets the user choose one or more folders by
-  browsing or by dragging folders onto the drop area. Selected folders are
-  listed with a **Remove** button, and the selection is kept when moving
-  between pages. These are the folders the duplicate search will use.
-- Placeholder pages for **Find unique sentences** and **Settings**, each with a
-  **Back** button.
-- Reusable components shared across the application: the folder selection
-  model, folder picker widget, safe callback runner, and gtkmm compatibility
-  helpers.
+  - The top bar has small **Home** and **Back** icon buttons and the window
+    close button.
+- **Compact interface:** small text, buttons, margins and icons.
+- **Bounded resizable window:** the window stays inside the monitor workarea.
+  A draggable handle at the lower right resizes the window. Any page that is
+  larger than the window gets horizontal and vertical scrollbars.
+- **Duplicate results screen:** when a search finishes, the app opens the
+  results screen automatically. Each chosen folder has its own column of
+  nested folder accordions. A folder shows its own duplicate and unique file
+  counts and the totals in its subfolders. Drag a column separator sideways
+  to change column widths. Click a folder to switch its column to the files in
+  that folder, then use **Folders** to return to the accordions. Clicking a
+  duplicate file or folder highlights and scrolls its copies in other columns
+  into line. The active separator shows copy and move icon buttons that copy
+  or move the selected item to the other column. Each copy or move hashes"
+  the source before the operation and the destination afterwards. A transfer
+  succeeds only when both hashes match. If a copy or move fails, a modal lists
+  each failed item and the reason, with icon buttons that open the source or
+  destination folder in the operating system file manager. Columns and pages
+  have horizontal and vertical scrollbars when content overflows.
+- **Duplicate search with BLAKE3 (multi-threaded):**
+  - folder screen: choose one or more folders by browsing or by drag-and-drop
+  - **Start search** opens the separate search screen. **Back** returns to the
+    folder screen while the search keeps running or stays paused. The button
+    on the folder screen changes to **Next** and returns to the search screen.
+  - while a search runs or is paused, adding or removing folders on the folder
+    screen updates the scan: removed folders stop at once and new folders are
+    searched. The results contain only the current folder list.
+  - the search finds all folders and files, then hashes files in
+    parallel with a pool of worker threads. The thread count comes from the
+    number of usable CPUs (`std::thread::hardware_concurrency`).
+  - the scan checks the usable CPUs and the GPU devices known to OpenCV. BLAKE3
+    hashing runs on CPU threads in this build, so GPUs are detected and shown
+    but do not run hash code.
+  - each file is hashed with BLAKE3 of its contents. Folders are hashed
+    bottom-up with BLAKE3 of their sorted tree entries and child hashes.
+    Independent folder subtrees hash in parallel.
+  - each worker thread keeps its own progress (items done and current path).
+    The scan panel shows the worker threads, CPU cores, GPU count and the
+    items done by each thread.
+  - **Pause** makes every worker stop at the next checkpoint (inside large
+    files too). **Resume** continues the same hash state without errors.
+    **Stop** wakes paused workers and joins all threads before the results are
+    saved.
+  - stores every hash, the folder tree, duplicate flags and folder properties in
+    the workspace (`scan.tsv`)
+  - live progress bar, files and folders found per searched folder, items
+    hashed, remaining-time estimate, duplicate file and duplicate folder counts
+  - duplicate flags are assigned in stable node order, so the saved result is
+    the same for any worker thread count
+  - folder property detection marks folders that must stay together: Git/VCS
+    folders, HTML folders with resource folders, macOS application bundles,
+    software projects, game projects, creative and media projects, build trees
+    and package trees
+- **OpenCV** (core, imgproc, imgcodecs, videoio) is linked for image and video
+  previews. The image page can show an image or the first frame of a video.
+- **Standalone Linux build:** all project code and BLAKE3 are static archives
+  inside the executable, `libstdc++` and `libgcc` are linked statically, and
+  `cmake --install` copies the needed GTK/OpenCV shared libraries next to the
+  installed executable with an `$ORIGIN` runtime path.
 - Exception handling, a thread-safe rotating file logger, a CMake build with
   automatic dependency installation, tests, memory-leak checks, and `menu.py`.
-
-Duplicate-file detection and unique-sentence handling are **not implemented
-yet**. The duplicate-files page currently stops after folder selection.
 
 ## Quick start
 
@@ -39,7 +92,7 @@ The menu has these options:
 | Build | Configures, compiles, then runs all tests and memory-leak checks for the current build type |
 | Clean | Removes `build/<type>` for the current build type only |
 | Run | Starts `dupli-gui`; builds and checks it first when the executable is missing |
-| Install | Installs `dupli-gui` to an install prefix; builds and checks it first when needed |
+| Install | Installs `dupli-gui` to an install prefix and bundles its runtime libraries; builds and checks it first when needed |
 | Switch build type | Switches between `debug` and `release` and saves the choice |
 | Exit | Leaves the menu |
 
@@ -61,6 +114,28 @@ python3 menu.py --status
 `Build` in the menu runs CMake configure, the compiler, and CTest. It succeeds
 only when all tests and leak checks pass.
 
+## Workspaces and stored state
+
+Workspaces are stored in the user data folder of the operating system:
+
+| Platform | Workspace folder |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME/dupli-finder/workspaces` or `~/.local/share/dupli-finder/workspaces` |
+| macOS | `~/Library/Application Support/DupliFinder/workspaces` |
+| Windows | `%LOCALAPPDATA%/DupliFinder/workspaces` |
+
+Each workspace has its own folder:
+
+- `workspace.meta` — name, type, created time, last-used time, status, selected
+  folders and final scan counts.
+- `scan.tsv` — one line per file and folder: kind, path, BLAKE3 hash, size,
+  duplicate flag, folder property tags and atomic flag.
+
+The theme setting is saved in `settings.conf` next to the `workspaces` folder.
+Starting a search option creates a new workspace immediately. Continuing a
+workspace restores its folders and scan results. Deleting or renaming a
+workspace changes the folder on disk right away.
+
 ## Automatic dependency installation
 
 CMake runs `cmake/EnsureDependencies.cmake` during configuration. It checks for:
@@ -69,6 +144,7 @@ CMake runs `cmake/EnsureDependencies.cmake` during configuration. It checks for:
 - gtkmm 4 development files (preferred, version 4.6 or newer), with gtkmm 3
   as a fallback
 - Boost headers (Boost.Test header-only variant)
+- OpenCV 4 development files (`opencv4`)
 - a C++17 compiler and CMake (CMake is already running)
 
 When `DFF_AUTO_INSTALL_DEPS=ON` (the default) and something is missing, CMake
@@ -76,12 +152,12 @@ uses the platform package manager:
 
 | Platform | Package manager | Packages |
 | --- | --- | --- |
-| Debian, Ubuntu, Linux Mint | `apt-get` | `build-essential pkg-config libboost-dev libgtkmm-4.0-dev` (or `libgtkmm-3.0-dev` when gtkmm 4 is not in the repositories) |
-| Fedora | `dnf` | `gcc-c++ make pkgconf-pkg-config boost-devel gtkmm4.0-devel` (or `gtkmm3.0-devel`) |
-| Arch Linux | `pacman` | `base-devel pkgconf boost gtkmm-4.0` (or `gtkmm3`) |
-| openSUSE | `zypper` | `gcc-c++ make pkg-config boost-devel gtkmm4-devel` (or `gtkmm3-devel`) |
-| Alpine Linux | `apk` | `build-base pkgconf boost-dev gtkmm4-dev` (or `gtkmm3-dev`) |
-| macOS | Homebrew | `pkg-config boost gtkmm4` (or `gtkmm3`) |
+| Debian, Ubuntu, Linux Mint | `apt-get` | `build-essential pkg-config libboost-dev libopencv-dev libgtkmm-4.0-dev` (or `libgtkmm-3.0-dev` when gtkmm 4 is not in the repositories) |
+| Fedora | `dnf` | `gcc-c++ make pkgconf-pkg-config boost-devel opencv-devel gtkmm4.0-devel` (or `gtkmm3.0-devel`) |
+| Arch Linux | `pacman` | `base-devel pkgconf boost opencv gtkmm-4.0` (or `gtkmm3`) |
+| openSUSE | `zypper` | `gcc-c++ make pkg-config boost-devel opencv-devel gtkmm4-devel` (or `gtkmm3-devel`) |
+| Alpine Linux | `apk` | `build-base pkgconf boost-dev opencv-dev gtkmm4-dev` (or `gtkmm3-dev`) |
+| macOS | Homebrew | `pkg-config boost opencv gtkmm4` (or `gtkmm3`) |
 
 Notes:
 
@@ -89,8 +165,8 @@ Notes:
   passwordless `sudo -n`. If that is not available, it tries `pkexec`, which
   shows the normal desktop password prompt. If neither works, CMake stops and
   prints the exact command to run manually.
-- On Windows, install gtkmm and Boost with MSYS2 or vcpkg first, then pass that
-  prefix to CMake with `-DCMAKE_PREFIX_PATH=...`. Automatic package
+- On Windows, install gtkmm, Boost and OpenCV with MSYS2 or vcpkg first, then
+  pass that prefix to CMake with `-DCMAKE_PREFIX_PATH=...`. Automatic package
   installation is not provided for Windows.
 - `DFF_GTKMM_PREFERENCE` can be `auto` (default), `4` or `3`. Use `3` to force
   gtkmm 3, for example on a system that only offers gtkmm 3.
@@ -127,12 +203,29 @@ cmake --build build/debug --target check --parallel
 # Run the application
 ./build/debug/bin/dupli-gui
 
-# Install to a prefix
+# Install to a prefix and bundle runtime libraries
 cmake --install build/debug --config Debug --prefix "$PWD/build/debug/install"
 ```
 
 The executable is always placed in `build/<type>/bin/dupli-gui`
 (`dupli-gui.exe` on Windows).
+
+### Standalone Linux build
+
+- Project libraries (`dupli_core`, `dupli_gui`, `dupli_blake3`) are static
+  archives linked into `dupli-gui`. BLAKE3 is the official portable C source in
+  `third_party/blake3`, compiled with the portable code path.
+- `libstdc++` and `libgcc` are linked statically with
+  `-static-libstdc++ -static-libgcc`.
+- `cmake --install` runs `cmake/BundleRuntime.cmake`. On Linux it copies the
+  shared libraries needed by the executable (GTK, gtkmm, OpenCV, GStreamer,
+  cairo, pango and helpers) into `<prefix>/lib/dupli-finder`. The installed
+  executable has the runtime path `$ORIGIN:$ORIGIN/../lib/dupli-finder`, so the
+  installed folder runs without system GTK/OpenCV packages. Set
+  `-DDFF_BUNDLE_RUNTIME_LIBS=OFF` to skip the copy.
+- The C library and dynamic loader are not copied. GTK's own system modules
+  (for example input methods or GStreamer codec plugins) still come from the
+  system.
 
 The application supports `--help`, `--version`, and `--smoke-test`. Logs are
 written to the user's state directory on Linux
@@ -148,8 +241,8 @@ All tests are registered with CTest:
 
 | Test | What it covers |
 | --- | --- |
-| `dupli_core_tests` | Page state, all navigation paths, Back behaviour, observers, invalid pages, folder selection validation, de-duplication, removal and clearing, safe action exception handling, logger validation, log levels, newline sanitising, rotation, retention limits, oversized lines, append mode, concurrent writes |
-| `dupli_gui_tests` | The real gtkmm window and buttons: the three required labels, each page opening, Back returning home, the Back button visibility, placeholder text, the folder picker layout, browse dialog creation and cancel/empty accept, adding and removing folders through the shared path, empty-state and feedback updates, drag-and-drop URI conversion, selection kept across pages, logger writes on navigation, theme loading |
+| `dupli_core_tests` | Page state and all navigation paths (including results page and Back), file copy/move transfer with hash verification, folder selection validation, safe action exception handling, logger validation/rotation/concurrency, BLAKE3 known vectors and incremental hashing, workspace create/save/load/list/rename/delete/touch and OS default folder, settings default dark and persistence, duplicate scanner hashing/tree/duplicates/progress/stop/pause, hardware detection, multi-threaded scan results equal to single-thread results, worker thread progress, pause/resume and stop of all worker threads, folder property detection (Git, HTML resources, `.app`, projects, games), scan record file round trip, OpenCV image preview loading and scaling |
+| `dupli_gui_tests` | The real gtkmm window and buttons: required labels, dark theme default, light/dark Settings toggle and saving, Header Home button on every page, close buttons, workspace list with type/created/last-used, Continue restoring folders after a restart, Rename and Delete, duplicate scan end-to-end with progress panel and saved hashes, pause/resume/stop, results screen columns, folder counts, file view, duplicate highlight, copy/move buttons, hash verification, failure modal with folder-open icon buttons, resize grip, scrollbars and window screen limits, image page preview option, folder picker browse/drag-and-drop/remove, logger writes, theme loading |
 | `dupli_app_smoke_test` | Starts the real `dupli-gui --smoke-test` executable, opens the main window and closes it again; covers option parsing, application startup and theme setup |
 | `menu_cli_tests` | `menu.py` state handling, clean/build/run/install/switch actions, build-before-run/install, invalid input, option validation and command construction |
 
@@ -171,39 +264,55 @@ Leak checking is integrated into the normal test run:
 - On non-Linux platforms or non-GCC/Clang compilers, the sanitizer flags are
   skipped; the tests still run normally.
 
-`tests/lsan.supp` contains one narrow suppression for the fontconfig cache
-(`leak:libfontconfig.so`), which GTK creates during startup and keeps for the
-process lifetime. Add another suppression only for a confirmed one-time
-allocation inside a system library; leaks in project code should never be
-suppressed.
+`tests/lsan.supp` contains narrow suppressions for one-time allocations inside
+external libraries: the fontconfig cache and a 16 KiB GLib/GStreamer type table
+allocated in a library constructor when OpenCV videoio loads GStreamer. Add a
+suppression only for a confirmed one-time allocation inside a system library;
+leaks in project code must never be suppressed.
 
 ## Project layout
 
 ```text
-CMakeLists.txt                    top-level build
+CMakeLists.txt                    top-level build, static links, OpenCV and bundling
 cmake/
-  Dependencies.cmake              finds packages after dependency setup
-  EnsureDependencies.cmake        checks and installs missing packages
-  RunGuiTest.cmake                runs the GUI test (uses xvfb-run on Linux)
+  Dependencies.cmake              finds gtkmm, Boost and OpenCV
+  EnsureDependencies.cmake        checks and installs missing packages (incl. OpenCV)
+  BundleRuntime.cmake             copies GTK/OpenCV libraries next to installed exe
+  RunGuiTest.cmake                runs GUI tests (uses xvfb-run on Linux)
 menu.py                           interactive/CLI project menu
+third_party/blake3/               vendored official BLAKE3 C sources
 src/
   core/
     app/app_controller.*          page state, navigation, observers
     app/safe_action.*             shared exception-safe callback runner
-    filesystem/folder_selection.* reusable validated folder list model
+    crypto/blake3_hash.*          BLAKE3 hashing wrapper and hex helpers
+    filesystem/folder_selection.* validated folder list model
     logging/rotating_file_logger.* rotating, thread-safe file logger
+    media/media_preview.*         OpenCV image/video first-frame loader
+    scan/duplicate_scanner.*      discovery, multi-threaded BLAKE3 tree hashes,
+                                  duplicate counts, folder properties, hardware
+                                  detection, per-thread progress, pause/stop,
+                                  scan file I/O
+    settings/app_settings.*       dark/light theme setting
+    workspace/workspace.*         workspace storage in the OS user data folder
   gui/
     folder_drop.*                 converts dropped URI lists to local paths
     gtk_helpers.*                 shared gtkmm 3 / gtkmm 4 compatibility helpers
     main.cpp                      application entry point and CLI options
-    main_window.*                 Gtk::ApplicationWindow and Gtk::Stack pages
-    theme.*                       GTK CSS provider
+    main_window.*                 window, home workspace list, pages, scan thread
+    theme.*                       dark/light GTK CSS provider
     widgets/folder_picker.*       reusable browse / drag-and-drop folder widget
+    widgets/scan_panel.*          reusable progress, ETA, duplicate and pause/stop panel
 tests/
   test_app_controller.cpp
+  test_blake3.cpp
   test_folder_selection.cpp
+  test_media.cpp
   test_rotating_file_logger.cpp
   test_safe_action.cpp
+  test_scanner.cpp
+  test_settings.cpp
+  test_workspace.cpp
   test_gui.cpp
   test_menu.py
   test_support/temp_directory.hpp
@@ -212,51 +321,47 @@ tests/
 
 ## Design and C++ practices
 
-- **Reusable components:** `FolderSelection` validates and de-duplicates
-  folder input without any GUI dependency. `gui::FolderPicker` turns that model
-  into a browse/drag-and-drop screen and is used by `MainWindow` as the
-  duplicate-files page. `gui::pathsFromUriList()` converts drag-and-drop URI
-  lists, `gui/gtk_helpers.*` holds the shared gtkmm compatibility and layout
-  helpers, and `dupli::runSafely()` wraps callbacks for both the window and the
-  picker.
+- **Reusable components:** `FolderSelection`, `gui::FolderPicker`,
+  `gui::ScanPanel`, `Blake3Hasher`, `DuplicateScanner`, `WorkspaceStore`,
+  `AppSettings`, `loadMediaPreview`, `runSafely()` and `gui/gtk_helpers.*` are
+  shared pieces used by `MainWindow` and tests.
 - **State pattern:** `AppController` owns the current `Page` and the rules for
   moving between pages. `MainWindow` only reacts to the state.
 - **Observer pattern:** `MainWindow` registers a callback with `AppController`.
   The controller notifies it after a page change, and the window updates the
   `Gtk::Stack`. Removing an observer during a callback is safe.
-- **Facade:** `MainWindow` hides the GTK widget structure behind simple
-  navigation events. `menu.py` hides the CMake/CTest details behind six
-  operations.
-- **Dependency injection and RAII:** the logger and controller are passed into
-  the window by reference. The logger owns its file through `std::ofstream`;
-  tests use an RAII temporary directory. No owning raw pointers are used.
+- **Facade:** `MainWindow` hides the GTK widget structure, workspace list and
+  background scan thread. `menu.py` hides the CMake/CTest details.
+- **Dependency injection and RAII:** the logger, controller, workspace store
+  and settings are passed into the window by reference. Workspace and settings
+  folders can be injected for tests. No owning raw pointers are used; the scan
+  thread and timers are stopped and joined in the destructor.
 - **Memory-safe containers:** `std::array`, `std::vector`, `std::string`,
-  `std::string_view`, `std::filesystem::path`, `std::unique_ptr`, and scoped
-  locks. GTK widget ownership stays inside gtkmm containers and C++ members.
-- **Exception handling:** invalid logger options throw `std::invalid_argument`;
-  file and directory failures throw `std::runtime_error`. `log()` is `noexcept`
-  and reports failures to `std::cerr` and `lastError()` instead of terminating
-  the GUI. GUI callbacks and drag-and-drop handlers run through the shared
-  `runSafely()` helper or catch their errors, and `main()` catches all startup
-  errors.
-- **Logging:** one line per event, local timestamp, level and message. Carriage
-  returns and newlines in messages are written as visible `\r` and `\n` escapes
-  so a message cannot forge a second log entry. Writes are mutex-protected and
-  flushed immediately.
+  `std::string_view`, `std::filesystem::path`, `std::unique_ptr`,
+  `std::optional`, and scoped locks. Worker threads always join before a scan
+  returns or throws, and the GUI stops and joins the scan thread in its
+  destructor. The scanner test suite is also clean under ThreadSanitizer.
+- **Exception handling:** file and workspace failures throw `std::runtime_error`
+  or `std::invalid_argument`. GUI callbacks run through `runSafely()`, and the
+  scan thread catches all exceptions and reports them to the panel and logger.
 - **Tests:** Boost.Test (header-only included variant) for C++ tests and
-  `unittest` for `menu.py`. Tests cover success paths, invalid input, boundary
-  sizes, and rotation limits.
+  `unittest` for `menu.py`.
 
 ## Current limits
 
-- Duplicate-file detection and removal are not implemented; the duplicate-files
-  page currently only collects the folders to search.
-- Unique-sentence search is not implemented.
-- The Settings page only contains a placeholder.
+- Unique-sentence search is not implemented yet.
+- Image perceptual duplicate search is not implemented yet; the page creates an
+  image workspace and provides an OpenCV image/video preview.
+- Duplicate detection only finds and records duplicate hashes; moving or
+  deleting duplicate files is not implemented yet.
 - Drag-and-drop is wired to real GTK drop events, but the tests exercise the
   URI conversion and shared add path directly; a real drag gesture from a
   desktop file manager was not tested.
 - The gtkmm 4 code path has not been compiled or tested. Folder drag-and-drop
   on gtkmm 4 requires GTK 4.6 or newer.
+- The standalone install copies shared libraries into the install folder; it is
+  not a single-file executable because system GTK/gtkmm static archives are not
+  available in the test distribution. The installed program was smoke-tested
+  from its install prefix.
 - The GUI test needs an X11 or XWayland display; on Linux CI, install `xvfb` if
   no desktop is available.
