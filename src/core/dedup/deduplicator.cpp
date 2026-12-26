@@ -384,6 +384,32 @@ DedupResult applyDeduplication(const DedupRequest& request,
         groups[key].push_back(&record);
     }
 
+    const std::vector<AtomicFolderUnit> atomicUnits = collectAtomicFolderUnits(records);
+    const auto insideAtomicFolder = [&atomicUnits](const std::filesystem::path& path) {
+        for (const AtomicFolderUnit& unit : atomicUnits) {
+            if (isSameOrUnder(path, unit.path)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto folderIsDuplicate = [&](const std::filesystem::path& folder,
+                                       const std::string& key) {
+        const auto found = counts.find(key);
+        if (found == counts.end() || found->second <= 1U) {
+            return false;
+        }
+        for (const ScanRecord& record : records) {
+            if (!record.isDirectory || normalized(record.path) == normalized(folder)) {
+                continue;
+            }
+            if (recordKey(record) == key) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     const auto fileDestination = [&](const std::filesystem::path& original,
                                      const std::filesystem::path& destinationRoot) {
         return availablePath(destinationRoot / original.filename());
@@ -428,6 +454,12 @@ DedupResult applyDeduplication(const DedupRequest& request,
                 if (covered) {
                     continue;
                 }
+                if (insideAtomicFolder(record->path)) {
+                    if (!record->isDirectory) {
+                        ++result.protectedAtomicFiles;
+                    }
+                    continue;
+                }
                 const std::string key = recordKey(*record);
                 const auto foundCount = counts.find(key);
                 if (foundCount == counts.end() || foundCount->second <= 1U) {
@@ -465,6 +497,9 @@ DedupResult applyDeduplication(const DedupRequest& request,
                 if (record.isDirectory || !isStrictlyUnder(record.path, source)) {
                     continue;
                 }
+                if (insideAtomicFolder(record.path)) {
+                    continue;
+                }
                 const std::string key = recordKey(record);
                 const auto foundCount = counts.find(key);
                 if (foundCount == counts.end() || foundCount->second != 1U) {
@@ -480,6 +515,44 @@ DedupResult applyDeduplication(const DedupRequest& request,
                       [](const PlannedMove& left, const PlannedMove& right) {
                           return left.original.string() < right.original.string();
                       });
+        }
+        if (request.mode == DedupMode::MoveDuplicates) {
+            for (const std::filesystem::path& requested : request.atomicFolderMoves) {
+                const std::filesystem::path clean = normalized(requested);
+                if (clean == source || !isStrictlyUnder(clean, source)) {
+                    continue;
+                }
+                const ScanRecord* folderRecord = nullptr;
+                for (const ScanRecord& record : records) {
+                    if (record.isDirectory && normalized(record.path) == clean) {
+                        folderRecord = &record;
+                        break;
+                    }
+                }
+                if (folderRecord == nullptr || !folderRecord->properties.atomic) {
+                    continue;
+                }
+                const std::string key = recordKey(*folderRecord);
+                if (!folderIsDuplicate(clean, key)) {
+                    continue;
+                }
+                bool alreadyPlanned = false;
+                for (const PlannedMove& move : planned) {
+                    if (isSameOrUnder(clean, move.original) ||
+                        isSameOrUnder(move.original, clean)) {
+                        alreadyPlanned = true;
+                        break;
+                    }
+                }
+                if (alreadyPlanned) {
+                    continue;
+                }
+                PlannedMove move;
+                move.original = clean;
+                move.destination = destinationFor(clean);
+                move.isDirectory = true;
+                planned.push_back(move);
+            }
         }
     } else {
         // All selected folders: derive the roots from the scan records. A root
@@ -570,6 +643,12 @@ DedupResult applyDeduplication(const DedupRequest& request,
                 std::vector<const ScanRecord*> ordered = members;
                 std::sort(ordered.begin(), ordered.end(),
                           [&](const ScanRecord* left, const ScanRecord* right) {
+                              const bool leftAtomic = insideAtomicFolder(left->path);
+                              const bool rightAtomic = insideAtomicFolder(right->path);
+                              if (leftAtomic != rightAtomic) {
+                                  // An atomic folder copy always stays whole.
+                                  return leftAtomic;
+                              }
                               const bool leftPrimary = isSameOrUnder(left->path, primary);
                               const bool rightPrimary = isSameOrUnder(right->path, primary);
                               if (leftPrimary != rightPrimary) {
@@ -596,6 +675,10 @@ DedupResult applyDeduplication(const DedupRequest& request,
                     if (!within && rootOf(member->path) == keeperRoot) {
                         continue;
                     }
+                    if (insideAtomicFolder(member->path)) {
+                        ++result.protectedAtomicFiles;
+                        continue;
+                    }
                     PlannedMove move;
                     move.original = normalized(member->path);
                     move.destination = segregationDestination(member->path);
@@ -608,6 +691,9 @@ DedupResult applyDeduplication(const DedupRequest& request,
                 const std::vector<const ScanRecord*>& members = fileGroups[key];
                 for (const ScanRecord* member : members) {
                     if (!isUniqueForMode(*member, members)) {
+                        continue;
+                    }
+                    if (insideAtomicFolder(member->path)) {
                         continue;
                     }
                     PlannedMove move;
@@ -627,6 +713,9 @@ DedupResult applyDeduplication(const DedupRequest& request,
                         continue;
                     }
                     if (!isUniqueForMode(*member, members)) {
+                        continue;
+                    }
+                    if (insideAtomicFolder(member->path)) {
                         continue;
                     }
                     const std::filesystem::path root = rootOf(member->path);
@@ -668,6 +757,10 @@ DedupResult applyDeduplication(const DedupRequest& request,
                                   return pathIsShallower(left->path, right->path);
                               });
                     for (std::size_t index = 1U; index < insidePrimary.size(); ++index) {
+                        if (insideAtomicFolder(insidePrimary[index]->path)) {
+                            ++result.protectedAtomicFiles;
+                            continue;
+                        }
                         PlannedMove move;
                         move.original = normalized(insidePrimary[index]->path);
                         move.destination = segregationDestination(insidePrimary[index]->path);
@@ -675,6 +768,44 @@ DedupResult applyDeduplication(const DedupRequest& request,
                         planned.push_back(move);
                     }
                 }
+            }
+        }
+        if (request.mode == DedupMode::MoveDuplicates) {
+            for (const std::filesystem::path& requested : request.atomicFolderMoves) {
+                const std::filesystem::path clean = normalized(requested);
+                if (clean == primary) {
+                    continue;
+                }
+                const ScanRecord* folderRecord = nullptr;
+                for (const ScanRecord& record : records) {
+                    if (record.isDirectory && normalized(record.path) == clean) {
+                        folderRecord = &record;
+                        break;
+                    }
+                }
+                if (folderRecord == nullptr || !folderRecord->properties.atomic) {
+                    continue;
+                }
+                const std::string key = recordKey(*folderRecord);
+                if (!folderIsDuplicate(clean, key)) {
+                    continue;
+                }
+                bool alreadyPlanned = false;
+                for (const PlannedMove& move : planned) {
+                    if (isSameOrUnder(clean, move.original) ||
+                        isSameOrUnder(move.original, clean)) {
+                        alreadyPlanned = true;
+                        break;
+                    }
+                }
+                if (alreadyPlanned) {
+                    continue;
+                }
+                PlannedMove move;
+                move.original = clean;
+                move.destination = segregationDestination(clean);
+                move.isDirectory = true;
+                planned.push_back(move);
             }
         }
     }

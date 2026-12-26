@@ -158,7 +158,7 @@ int main(int argc, char* argv[]) {
             try {
                 dupli::gui::applyTheme(settings.theme());
                 window = std::make_unique<dupli::MainWindow>(controller, *logger, workspaces,
-                                                             settings);
+                                                             settings, !options.smokeTest);
                 application->add_window(*window);
                 window->showWindow();
                 logger->info("Main window is ready");

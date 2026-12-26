@@ -69,6 +69,11 @@ struct DedupRequest final {
     // as duplicates too. When false, only copies in other selected folders
     // count as duplicates.
     bool withinEachSelectedFolder{true};
+    // Complete atomic folders (Git folders, web sites with assets, application
+    // bundles, projects, build or package trees) that the user chose to move to
+    // the segregation folder as one unit. These folders must be exact duplicate
+    // folders. When this list is empty no atomic folder is moved.
+    std::vector<std::filesystem::path> atomicFolderMoves;
 };
 
 struct DedupResult final {
@@ -77,6 +82,9 @@ struct DedupResult final {
     DedupOperation operation;
     std::size_t movedFiles{0};
     std::size_t movedFolders{0};
+    // Duplicate files inside atomic folders that were kept in place because a
+    // single file must not move out of such a folder.
+    std::size_t protectedAtomicFiles{0};
     std::vector<std::string> failures;
 
     [[nodiscard]] std::size_t movedItems() const noexcept { return movedFiles + movedFolders; }

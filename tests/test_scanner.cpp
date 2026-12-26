@@ -658,6 +658,75 @@ BOOST_AUTO_TEST_CASE(empty_folder_hashes_without_children) {
                       Blake3Hasher::hashBytesHex(""));
 }
 
+BOOST_AUTO_TEST_CASE(folder_properties_detect_more_atomic_types_and_html_references) {
+    test::TempDirectory temp;
+    const auto site = temp.path() / "site";
+    writeText(site / "index.html",
+              "<html><body><img src=\"my_assets/logo.png\"><script src=\"./app.js\"></script>"
+              "</body></html>");
+    writeText(site / "my_assets" / "logo.png", "png");
+    writeText(site / "app.js", "console.log('x');");
+    const FolderProperties siteProps = detectFolderProperties(site, {"index.html", "my_assets", "app.js"});
+    BOOST_CHECK(siteProps.atomic);
+    BOOST_CHECK(hasTag(siteProps.tags, "html"));
+    BOOST_CHECK(hasTag(siteProps.tags, "html-resources"));
+
+    const FolderProperties htmlOnly = detectFolderProperties("/tmp/plainhtml", {"page.html"});
+    BOOST_CHECK(!htmlOnly.atomic);
+    BOOST_CHECK(hasTag(htmlOnly.tags, "html"));
+
+    const FolderProperties build = detectFolderProperties("/tmp/out", {"CMakeCache.txt"});
+    BOOST_CHECK(build.atomic);
+    BOOST_CHECK(hasTag(build.tags, "build-tree"));
+
+    const FolderProperties packages = detectFolderProperties("/tmp/node_modules", {"left-pad"});
+    BOOST_CHECK(packages.atomic);
+    BOOST_CHECK(hasTag(packages.tags, "package-tree"));
+
+    const FolderProperties media = detectFolderProperties("/tmp/edit", {"cut.prproj"});
+    BOOST_CHECK(media.atomic);
+    BOOST_CHECK(hasTag(media.tags, "media-project"));
+
+    const FolderProperties creative = detectFolderProperties("/tmp/art", {"scene.blend"});
+    BOOST_CHECK(creative.atomic);
+    BOOST_CHECK(hasTag(creative.tags, "creative-project"));
+}
+
+BOOST_AUTO_TEST_CASE(atomic_folder_units_keep_only_top_most_atomic_folder) {
+    test::TempDirectory temp;
+    const auto project = temp.path() / "project";
+    writeText(project / "CMakeLists.txt", "project(x)");
+    writeText(project / "nested" / ".git" / "HEAD", "ref: refs/heads/main");
+    writeText(project / "src" / "main.cpp", "int main() { return 0; }");
+    const auto repoOnly = temp.path() / "plain-parent" / "repo";
+    writeText(repoOnly / ".git" / "HEAD", "ref: refs/heads/main");
+    writeText(repoOnly / "readme.txt", "hello");
+
+    ScanControl control;
+    DuplicateScanner scanner;
+    const ScanResult result = scanner.scan({project, temp.path() / "plain-parent"}, control, {});
+    const std::vector<AtomicFolderUnit> units = collectAtomicFolderUnits(result.records);
+    bool foundProject = false;
+    bool foundRepo = false;
+    for (const AtomicFolderUnit& unit : units) {
+        if (unit.path == project.lexically_normal()) {
+            foundProject = true;
+        }
+        if (unit.path == repoOnly.lexically_normal()) {
+            foundRepo = true;
+        }
+        BOOST_CHECK(unit.path != (project / "nested").lexically_normal());
+    }
+    BOOST_CHECK(foundProject);
+    BOOST_CHECK(foundRepo);
+
+    const std::vector<AtomicFolderUnit> walked =
+        detectAtomicFolderUnits({temp.path() / "plain-parent"});
+    BOOST_REQUIRE_EQUAL(walked.size(), 1U);
+    BOOST_CHECK_EQUAL(walked.front().path, repoOnly.lexically_normal());
+    BOOST_CHECK(hasTag(walked.front().properties.tags, "git"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace dupli

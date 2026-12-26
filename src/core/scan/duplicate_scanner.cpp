@@ -8,6 +8,8 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <functional>
+#include <initializer_list>
 #include <iomanip>
 #include <mutex>
 #include <set>
@@ -462,72 +464,267 @@ FolderProperties detectFolderProperties(const std::filesystem::path& folder,
     const std::string folderName = lowerCopy(folder.filename().string());
 
     const auto add = [&properties](const char* tag, bool atomic) {
+        if (std::find(properties.tags.begin(), properties.tags.end(), tag) !=
+            properties.tags.end()) {
+            return;
+        }
         properties.tags.emplace_back(tag);
         if (atomic) {
             properties.atomic = true;
         }
     };
 
+    const auto hasChildExtension = [&childNames](std::string_view extension) {
+        return containsExtension(childNames, extension);
+    };
+    const auto isFolderNamed = [&folderName](std::string_view wanted) {
+        return folderName == wanted;
+    };
+    const auto endsWithAny = [](const std::string& name,
+                                std::initializer_list<std::string_view> suffixes) {
+        for (const std::string_view suffix : suffixes) {
+            if (endsWith(name, suffix)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Version-control folders are always one unit. Never split them.
     if (containsName(childNames, ".git")) {
         add("git", true);
     }
-    if (containsName(childNames, ".hg") || containsName(childNames, ".svn")) {
+    if (containsName(childNames, ".hg") || containsName(childNames, ".svn") ||
+        containsName(childNames, ".bzr") || containsName(childNames, "_darcs")) {
         add("vcs", true);
     }
-    if (endsWith(folderName, ".app") || endsWith(folderName, ".bundle") ||
-        endsWith(folderName, ".framework") || endsWith(folderName, ".plugin") ||
-        endsWith(folderName, ".kext") ||
+
+    // macOS application bundles and similar package folders.
+    if (endsWithAny(folderName, {".app", ".bundle", ".framework", ".plugin", ".kext",
+                                 ".xcarchive", ".component", ".prefpane", ".qlgenerator"}) ||
         (containsName(childNames, "Info.plist") && containsName(childNames, "Contents"))) {
         add("app-bundle", true);
     }
 
+    // Software projects with a known build or package marker.
     const bool hasProjectMarker =
-        containsName(childNames, "CMakeLists.txt") || containsName(childNames, "package.json") ||
-        containsName(childNames, "Cargo.toml") || containsName(childNames, "pyproject.toml") ||
-        containsName(childNames, "pom.xml") || containsName(childNames, "build.gradle") ||
-        containsName(childNames, "go.mod") || containsName(childNames, "Makefile") ||
-        containsName(childNames, "meson.build") || containsExtension(childNames, ".sln") ||
-        containsExtension(childNames, ".csproj") || containsExtension(childNames, ".vcxproj");
+        containsName(childNames, "CMakeLists.txt") ||
+        containsName(childNames, "package.json") ||
+        containsName(childNames, "Cargo.toml") ||
+        containsName(childNames, "pyproject.toml") ||
+        containsName(childNames, "pom.xml") ||
+        containsName(childNames, "build.gradle") ||
+        containsName(childNames, "build.gradle.kts") ||
+        containsName(childNames, "settings.gradle") ||
+        containsName(childNames, "go.mod") ||
+        containsName(childNames, "Makefile") ||
+        containsName(childNames, "meson.build") ||
+        containsName(childNames, "Package.swift") ||
+        containsName(childNames, "Gemfile") ||
+        containsName(childNames, "composer.json") ||
+        containsName(childNames, "mix.exs") ||
+        containsName(childNames, "pubspec.yaml") ||
+        containsName(childNames, "build.sbt") ||
+        containsName(childNames, "stack.yaml") ||
+        containsName(childNames, "deno.json") ||
+        containsName(childNames, "bun.lockb") ||
+        containsName(childNames, "setup.py") ||
+        containsName(childNames, "setup.cfg") ||
+        containsExtension(childNames, ".sln") ||
+        containsExtension(childNames, ".csproj") ||
+        containsExtension(childNames, ".fsproj") ||
+        containsExtension(childNames, ".vcxproj") ||
+        endsWithAny(folderName, {".xcodeproj", ".xcworkspace", ".gemspec", ".cabal"});
     if (hasProjectMarker) {
         add("project", true);
     }
 
-    if (containsExtension(childNames, ".uproject") || containsExtension(childNames, ".uplugin") ||
-        containsName(childNames, "project.godot") || containsExtension(childNames, ".unity")) {
+    // Game projects.
+    const bool hasGameMarker =
+        hasChildExtension(".uproject") || hasChildExtension(".uplugin") ||
+        containsName(childNames, "project.godot") || hasChildExtension(".unity") ||
+        containsName(childNames, "game.project") ||
+        (containsName(childNames, "Assets") &&
+         containsName(childNames, "ProjectSettings")) ||
+        (containsName(childNames, "main.lua") && containsName(childNames, "conf.lua")) ||
+        hasChildExtension(".yyp") || hasChildExtension(".gmx") ||
+        endsWithAny(folderName, {".rpgproject"});
+    if (hasGameMarker) {
         add("game-project", true);
     }
-    if (containsExtension(childNames, ".blend") || containsExtension(childNames, ".aep") ||
-        containsExtension(childNames, ".kra") || containsExtension(childNames, ".psd")) {
+
+    // Creative projects with editable source files.
+    const bool hasCreativeMarker =
+        hasChildExtension(".blend") || hasChildExtension(".blend1") ||
+        hasChildExtension(".aep") || hasChildExtension(".aet") ||
+        hasChildExtension(".kra") || hasChildExtension(".psd") ||
+        hasChildExtension(".psb") || hasChildExtension(".xcf") ||
+        hasChildExtension(".aseprite") || hasChildExtension(".ase") ||
+        hasChildExtension(".clip") || hasChildExtension(".sai") ||
+        hasChildExtension(".sai2") || hasChildExtension(".afdesign") ||
+        hasChildExtension(".afphoto") || hasChildExtension(".sketch") ||
+        hasChildExtension(".fig") || hasChildExtension(".c4d") ||
+        hasChildExtension(".indd") || hasChildExtension(".ai");
+    if (hasCreativeMarker) {
         add("creative-project", true);
     }
-    if (containsExtension(childNames, ".kdenlive") || containsExtension(childNames, ".osp") ||
-        containsExtension(childNames, ".rpp") || containsExtension(childNames, ".prproj") ||
-        containsExtension(childNames, ".veg")) {
+
+    // Media projects with timeline or session metadata.
+    const bool hasMediaMarker =
+        hasChildExtension(".kdenlive") || hasChildExtension(".osp") ||
+        hasChildExtension(".rpp") || hasChildExtension(".prproj") ||
+        hasChildExtension(".veg") || hasChildExtension(".fcpxml") ||
+        hasChildExtension(".drp") || hasChildExtension(".aup3") ||
+        hasChildExtension(".als") || hasChildExtension(".flp") ||
+        hasChildExtension(".ptx") || hasChildExtension(".sesx") ||
+        hasChildExtension(".cpr") || hasChildExtension(".band") ||
+        hasChildExtension(".omf") || hasChildExtension(".edl");
+    if (hasMediaMarker) {
         add("media-project", true);
     }
 
-    if (containsName(childNames, "CMakeCache.txt") || containsName(childNames, "build.ninja")) {
+    // Build trees: generated trees that must not be mixed with source files.
+    const bool hasBuildMarker =
+        containsName(childNames, "CMakeCache.txt") ||
+        containsName(childNames, "build.ninja") ||
+        containsName(childNames, "compile_commands.json") ||
+        containsName(childNames, "CMakeFiles") ||
+        hasChildExtension(".ninja") ||
+        containsName(childNames, ".ninja_deps") ||
+        containsName(childNames, ".ninja_log") ||
+        containsName(childNames, ".gradle") ||
+        containsName(childNames, "gradlew") ||
+        isFolderNamed("cmakefiles") ||
+        endsWithAny(folderName, {".egg-info"});
+    if (hasBuildMarker) {
         add("build-tree", true);
     }
-    if (containsName(childNames, "node_modules") ||
-        containsName(childNames, "site-packages")) {
+
+    // Installed package trees.
+    const bool hasPackageMarker =
+        containsName(childNames, "node_modules") ||
+        containsName(childNames, "site-packages") ||
+        containsName(childNames, "bower_components") ||
+        containsName(childNames, "Pods") ||
+        containsName(childNames, "Carthage") ||
+        containsName(childNames, ".pnpm-store") ||
+        isFolderNamed("node_modules") || isFolderNamed("site-packages") ||
+        isFolderNamed(".venv") || isFolderNamed("venv") ||
+        isFolderNamed("bower_components") || isFolderNamed("pods") ||
+        isFolderNamed("carthage") ||
+        (isFolderNamed("vendor") && containsName(childNames, "autoload.php"));
+    if (hasPackageMarker) {
         add("package-tree", true);
     }
 
-    const bool hasHtml = containsExtension(childNames, ".html") ||
-                         containsExtension(childNames, ".htm");
+    // HTML files and their local resource files or asset folders. A folder
+    // with HTML is noted; it is atomic when it has local resources because
+    // moving one file away can break the page.
+    const bool hasHtml = hasChildExtension(".html") || hasChildExtension(".htm");
     if (hasHtml) {
         add("html", false);
         bool hasResources = false;
         for (const std::string& name : childNames) {
             const std::string lower = lowerCopy(name);
-            if (lower == "assets" || lower == "css" || lower == "js" || lower == "images" ||
-                lower == "img" || lower == "scripts" || lower == "styles" ||
-                lower == "static" || lower == "fonts" || lower == "media" ||
+            if (lower == "assets" || lower == "css" || lower == "js" ||
+                lower == "images" || lower == "img" || lower == "scripts" ||
+                lower == "styles" || lower == "static" || lower == "fonts" ||
+                lower == "media" || lower == "public" || lower == "dist" ||
                 endsWith(lower, "_files") || endsWith(lower, ".files") ||
                 endsWith(lower, ".resources")) {
                 hasResources = true;
                 break;
+            }
+            if (endsWithAny(lower, {".css", ".js", ".mjs", ".png", ".jpg", ".jpeg",
+                                    ".gif", ".svg", ".webp", ".bmp", ".ico", ".woff",
+                                    ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".ogg",
+                                    ".mp3"})) {
+                hasResources = true;
+                break;
+            }
+        }
+        if (!hasResources) {
+            // Look into the HTML files for a local src, href or url reference
+            // that exists next to the page or in a relative folder.
+            for (const std::string& name : childNames) {
+                const std::string lower = lowerCopy(name);
+                if (!endsWith(lower, ".html") && !endsWith(lower, ".htm")) {
+                    continue;
+                }
+                std::ifstream input(folder / name, std::ios::binary);
+                if (!input) {
+                    continue;
+                }
+                std::string content(256U * 1024U, '\0');
+                input.read(content.data(), static_cast<std::streamsize>(content.size()));
+                content.resize(static_cast<std::size_t>(input.gcount()));
+                const auto isLocalReference = [&folder](std::string reference) {
+                    while (!reference.empty() &&
+                           (reference.back() == ')' || reference.back() == ',' ||
+                            reference.back() == ';')) {
+                        reference.pop_back();
+                    }
+                    const std::string lowerReference = lowerCopy(reference);
+                    if (reference.empty() || reference.front() == '#' ||
+                        reference.front() == '/' || reference.front() == '\\' ||
+                        lowerReference.rfind("http:", 0U) == 0U ||
+                        lowerReference.rfind("https:", 0U) == 0U ||
+                        lowerReference.rfind("//", 0U) == 0U ||
+                        lowerReference.rfind("data:", 0U) == 0U ||
+                        lowerReference.rfind("mailto:", 0U) == 0U ||
+                        lowerReference.rfind("tel:", 0U) == 0U ||
+                        lowerReference.rfind("javascript:", 0U) == 0U) {
+                        return false;
+                    }
+                    const std::size_t cut = reference.find_first_of("?#");
+                    if (cut != std::string::npos) {
+                        reference.resize(cut);
+                    }
+                    if (reference.empty()) {
+                        return false;
+                    }
+                    std::error_code existsError;
+                    return std::filesystem::exists(folder / reference, existsError) &&
+                           !existsError;
+                };
+                for (const char* attribute : {"src=", "href="}) {
+                    std::size_t position = 0U;
+                    while ((position = content.find(attribute, position)) != std::string::npos) {
+                        position += std::string_view(attribute).size();
+                        while (position < content.size() &&
+                               (content[position] == ' ' || content[position] == '\t')) {
+                            ++position;
+                        }
+                        if (position >= content.size()) {
+                            break;
+                        }
+                        char quote = '\0';
+                        if (content[position] == '"' || content[position] == '\'') {
+                            quote = content[position++];
+                        }
+                        const std::size_t start = position;
+                        while (position < content.size()) {
+                            const char character = content[position];
+                            if (quote != '\0' ? character == quote
+                                              : (character == '>' || character == ' ' ||
+                                                 character == '\t' || character == '\r' ||
+                                                 character == '\n')) {
+                                break;
+                            }
+                            ++position;
+                        }
+                        if (isLocalReference(content.substr(start, position - start))) {
+                            hasResources = true;
+                            break;
+                        }
+                    }
+                    if (hasResources) {
+                        break;
+                    }
+                }
+                if (hasResources) {
+                    break;
+                }
             }
         }
         if (hasResources) {
@@ -536,6 +733,136 @@ FolderProperties detectFolderProperties(const std::filesystem::path& folder,
     }
 
     return properties;
+}
+
+std::vector<AtomicFolderUnit> collectAtomicFolderUnits(
+    const std::vector<ScanRecord>& records) {
+    const auto normalized = [](const std::filesystem::path& path) {
+        return path.lexically_normal();
+    };
+    const auto isUnder = [&normalized](const std::filesystem::path& item,
+                                       const std::filesystem::path& parent) {
+        const std::filesystem::path cleanItem = normalized(item);
+        const std::filesystem::path cleanParent = normalized(parent);
+        auto itemIt = cleanItem.begin();
+        const auto itemEnd = cleanItem.end();
+        for (auto parentIt = cleanParent.begin(); parentIt != cleanParent.end();
+             ++parentIt, ++itemIt) {
+            if (itemIt == itemEnd || *itemIt != *parentIt) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<const ScanRecord*> atomicRecords;
+    for (const ScanRecord& record : records) {
+        if (record.isDirectory && record.properties.atomic) {
+            atomicRecords.push_back(&record);
+        }
+    }
+    const auto pathDepth = [](const std::filesystem::path& path) {
+        const std::filesystem::path clean = path.lexically_normal();
+        return std::distance(clean.begin(), clean.end());
+    };
+    std::sort(atomicRecords.begin(), atomicRecords.end(),
+              [&pathDepth](const ScanRecord* left, const ScanRecord* right) {
+                  const auto leftDepth = pathDepth(left->path);
+                  const auto rightDepth = pathDepth(right->path);
+                  if (leftDepth != rightDepth) {
+                      return leftDepth < rightDepth;
+                  }
+                  return left->path.string() < right->path.string();
+              });
+
+    std::vector<AtomicFolderUnit> units;
+    for (const ScanRecord* record : atomicRecords) {
+        bool covered = false;
+        for (const AtomicFolderUnit& unit : units) {
+            if (isUnder(record->path, unit.path)) {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) {
+            continue;
+        }
+        AtomicFolderUnit unit;
+        unit.path = normalized(record->path);
+        unit.properties = record->properties;
+        units.push_back(std::move(unit));
+    }
+    std::sort(units.begin(), units.end(),
+              [](const AtomicFolderUnit& left, const AtomicFolderUnit& right) {
+                  return left.path.string() < right.path.string();
+              });
+    return units;
+}
+
+std::vector<AtomicFolderUnit> detectAtomicFolderUnits(
+    const std::vector<std::filesystem::path>& roots) {
+    std::vector<AtomicFolderUnit> units;
+    std::vector<std::string> seenFolders;
+    std::vector<std::string> seenUnits;
+
+    const std::function<void(const std::filesystem::path&)> visit =
+        [&](const std::filesystem::path& folder) {
+            const std::filesystem::path clean = folder.lexically_normal();
+            const std::string key = clean.string();
+            if (std::find(seenFolders.begin(), seenFolders.end(), key) != seenFolders.end()) {
+                return;
+            }
+            seenFolders.push_back(key);
+            std::error_code error;
+            std::filesystem::directory_iterator iterator(clean, error);
+            if (error) {
+                return;
+            }
+            std::vector<std::string> childNames;
+            std::vector<std::filesystem::path> childFolders;
+            const std::filesystem::directory_iterator end;
+            for (; iterator != end; iterator.increment(error)) {
+                if (error) {
+                    break;
+                }
+                const std::string name = iterator->path().filename().string();
+                childNames.push_back(name);
+                std::error_code statusError;
+                const std::filesystem::file_status status =
+                    iterator->symlink_status(statusError);
+                if (!statusError && std::filesystem::is_directory(status) &&
+                    !std::filesystem::is_symlink(status)) {
+                    childFolders.push_back(iterator->path());
+                }
+            }
+            FolderProperties properties = detectFolderProperties(clean, childNames);
+            if (properties.atomic) {
+                if (std::find(seenUnits.begin(), seenUnits.end(), key) == seenUnits.end()) {
+                    seenUnits.push_back(key);
+                    AtomicFolderUnit unit;
+                    unit.path = clean;
+                    unit.properties = std::move(properties);
+                    units.push_back(std::move(unit));
+                }
+                return;
+            }
+            std::sort(childFolders.begin(), childFolders.end());
+            for (const std::filesystem::path& child : childFolders) {
+                visit(child);
+            }
+        };
+
+    for (const std::filesystem::path& root : roots) {
+        std::error_code error;
+        if (std::filesystem::is_directory(root, error) && !error) {
+            visit(root);
+        }
+    }
+    std::sort(units.begin(), units.end(),
+              [](const AtomicFolderUnit& left, const AtomicFolderUnit& right) {
+                  return left.path.string() < right.path.string();
+              });
+    return units;
 }
 
 const char* scanIssueKindName(ScanIssueKind kind) {

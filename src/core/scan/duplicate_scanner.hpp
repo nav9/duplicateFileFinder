@@ -28,6 +28,15 @@ struct FolderProperties final {
     std::vector<std::string> tags;
 };
 
+// A folder that must stay together as one unit (a Git folder, a web site with
+// its assets, an application bundle, a project, a build tree, a package tree
+// and so on). The path is the top-most atomic folder; nested atomic folders
+// are part of this unit.
+struct AtomicFolderUnit final {
+    std::filesystem::path path;
+    FolderProperties properties;
+};
+
 struct ScanRecord final {
     std::filesystem::path path;
     bool isDirectory{false};
@@ -184,6 +193,15 @@ void saveScanRecords(const std::filesystem::path& file, const std::vector<ScanRe
 [[nodiscard]] FolderProperties detectFolderProperties(
     const std::filesystem::path& folder,
     const std::vector<std::string>& childNames);
+
+// Returns the top-most atomic folder units found in scan records. Nested
+// atomic folders are merged into their atomic parent.
+[[nodiscard]] std::vector<AtomicFolderUnit> collectAtomicFolderUnits(
+    const std::vector<ScanRecord>& records);
+
+// Walks the folders on disk and returns the top-most atomic folder units.
+[[nodiscard]] std::vector<AtomicFolderUnit> detectAtomicFolderUnits(
+    const std::vector<std::filesystem::path>& roots);
 
 // Recursively hashes files and folders with BLAKE3 and counts duplicates.
 // The hashing phase uses a pool of worker threads sized from the detected

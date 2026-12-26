@@ -40,7 +40,8 @@ struct MainWindowTestAccess;
 class MainWindow final : public Gtk::ApplicationWindow {
 public:
     MainWindow(AppController& controller, RotatingFileLogger& logger,
-               WorkspaceStore& workspaces, AppSettings& settings);
+               WorkspaceStore& workspaces, AppSettings& settings,
+               bool showStartupPrompt = true);
     ~MainWindow() override;
 
     MainWindow(const MainWindow&) = delete;
@@ -50,6 +51,9 @@ public:
 
     // Shows the window. The calling code must add the window to a Gtk::Application first.
     void showWindow();
+
+protected:
+    void on_hide() override;
 
 private:
     friend struct MainWindowTestAccess;
@@ -139,6 +143,13 @@ private:
     [[nodiscard]] bool ensureActiveWorkspace(WorkspaceType type);
 
     void onSearchReportClicked();
+    void openHelpDialog();
+    void maybeShowContinuePrompt();
+    void onContinueDialogResponse(int responseId);
+    void appendReportEntry(const std::string& entry);
+    void updateImageTestCompareButton();
+    void updateImageSizeControls();
+    void openImageAlgorithmHelpDialog();
     void openImportWorkspaceDialog();
     void onImportWorkspaceResponse(int responseId);
     void openExportWorkspaceDialog(const std::string& id);
@@ -197,6 +208,7 @@ private:
     Gtk::Button m_startButton;
     Gtk::Box m_resultsPage;
     Gtk::Label m_resultsTitle;
+    Gtk::Label m_resultsHint;
     Gtk::Button m_searchReportButton;
     Gtk::Button m_dedupNowButton;
     Gtk::Label m_resultsIssues;
@@ -204,6 +216,7 @@ private:
     Gtk::Label m_dedupStatus;
     std::vector<ScanIssue> m_resultIssues;
     std::string m_scanReportText;
+    std::vector<std::string> m_reportEntries;
 
     // Results snapshot of the active workspace and its de-duplication state.
     std::vector<std::filesystem::path> m_resultRoots;
@@ -253,6 +266,8 @@ private:
     Gtk::Button m_homeButton;
     Gtk::Button m_backButton;
     Gtk::Button m_headerCloseButton;
+    Gtk::Button m_settingsButton;
+    Gtk::Button m_helpButton;
     Gtk::Button m_proceedButton;
     Gtk::Button m_dedupButton;
     Gtk::Button m_undoDedupButton;
@@ -271,7 +286,6 @@ private:
     Gtk::Button m_duplicateButton;
     Gtk::Button m_uniqueButton;
     Gtk::Button m_imageButton;
-    Gtk::Button m_settingsButton;
 
     Gtk::Box m_uniquePage;
     Gtk::Box m_uniqueResultsPage;
@@ -290,17 +304,21 @@ private:
     Gtk::Button m_previewButton;
     Gtk::Label m_previewInfo;
     Gtk::ComboBoxText m_imageAlgorithmCombo;
-    Gtk::SpinButton m_imageRatioSpin;
+    Gtk::ComboBoxText m_imageSizeCombo;
+    Gtk::SpinButton m_imageCustomSizeSpin;
+    Gtk::CheckButton m_imageTextCheck;
     Gtk::Button m_imageTestButton;
     Gtk::Button m_imageScanButton;
     Gtk::CheckButton m_convertWebpCheck;
     Gtk::Entry m_webpBackupEntry;
     Gtk::Button m_webpBackupBrowseButton;
     Gtk::Button m_undoWebpButton;
+    Gtk::Box* m_webpBackupRow{nullptr};
+    Gtk::Label* m_webpBackupHint{nullptr};
     Gtk::Label m_imageFeedback;
     WebpConversionState m_webpState;
     ImageHashAlgorithm m_imageAlgorithm{ImageHashAlgorithm::PHash};
-    double m_imageResizeRatio{1.0};
+    int m_imageHashSize{kDefaultImageHashSize};
 #if DUPLI_GTKMM_MAJOR >= 4
     Gtk::Picture m_previewImage;
 #else
@@ -335,7 +353,9 @@ private:
     Gtk::Label* m_imageTestFilesLabel{nullptr};
     Gtk::Label* m_imageTestFeedback{nullptr};
     Gtk::TextView* m_imageTestResultsView{nullptr};
+    Gtk::Box* m_imageTestThumbnails{nullptr};
     Gtk::Entry* m_imageTestRatiosEntry{nullptr};
+    Gtk::CheckButton* m_imageTestTextCheck{nullptr};
     std::vector<Gtk::CheckButton*> m_imageTestAlgorithmChecks;
     std::vector<std::filesystem::path> m_imageTestFiles;
     std::unique_ptr<Gtk::FileChooserDialog> m_imageTestFileDialog;
@@ -356,6 +376,10 @@ private:
     std::unique_ptr<Gtk::FileChooserDialog> m_dedupFolderDialog;
     bool m_dedupFolderTargetIsSegregation{true};
     std::unique_ptr<Gtk::Dialog> m_dedupHelpDialog;
+    std::unique_ptr<Gtk::Dialog> m_helpDialog;
+    std::unique_ptr<Gtk::Dialog> m_continueDialog;
+    std::string m_continueWorkspaceId;
+    bool m_showStartupPrompt{true};
     std::unique_ptr<Gtk::Dialog> m_reportDialog;
     std::unique_ptr<Gtk::Dialog> m_issuesDialog;
     std::unique_ptr<Gtk::FileChooserDialog> m_exportDialog;

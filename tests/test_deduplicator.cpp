@@ -279,6 +279,100 @@ BOOST_AUTO_TEST_CASE(duplicate_mode_keeps_one_copy_when_all_copies_are_in_the_so
     BOOST_CHECK(std::filesystem::exists(segregation / "rootB" / "second.txt"));
 }
 
+BOOST_AUTO_TEST_CASE(atomic_folders_are_kept_whole_by_default) {
+    test::TempDirectory temp;
+    const auto rootA = temp.path() / "rootA";
+    const auto rootB = temp.path() / "rootB";
+    const auto segregation = temp.path() / "segregation";
+    writeText(rootA / "project" / "CMakeLists.txt", "project(x)");
+    writeText(rootA / "project" / "a.txt", "same content");
+    writeText(rootA / "project" / "b.txt", "same content");
+    writeText(rootB / "copy.txt", "same content");
+    const std::vector<ScanRecord> records = scanRoots({rootA, rootB});
+    DedupState state;
+    DedupRequest request;
+    request.mode = DedupMode::MoveDuplicates;
+    request.primaryFolder = rootA;
+    request.segregationFolder = segregation;
+
+    // Without an atomic folder selection, no file moves out of the project.
+    const DedupResult result = applyDeduplication(request, records, state);
+    BOOST_REQUIRE(result.ok);
+    BOOST_CHECK(result.failures.empty());
+    BOOST_CHECK(std::filesystem::exists(rootA / "project" / "a.txt"));
+    BOOST_CHECK(std::filesystem::exists(rootA / "project" / "b.txt"));
+    BOOST_CHECK(result.protectedAtomicFiles >= 1U);
+    // The non-atomic copy outside the project can still move.
+    BOOST_CHECK(std::filesystem::exists(rootA / "project" / "a.txt"));
+    BOOST_CHECK(!std::filesystem::exists(rootB / "copy.txt"));
+    BOOST_CHECK(std::filesystem::exists(segregation / "rootB" / "copy.txt"));
+}
+
+BOOST_AUTO_TEST_CASE(duplicate_atomic_folder_moves_only_when_selected) {
+    test::TempDirectory temp;
+    const auto rootA = temp.path() / "rootA";
+    const auto rootB = temp.path() / "rootB";
+    const auto segregation = temp.path() / "segregation";
+    writeText(rootA / "pkg" / "CMakeLists.txt", "project(pkg)");
+    writeText(rootA / "pkg" / "sub" / "code.cpp", "int main() { return 0; }");
+    writeText(rootB / "pkg" / "CMakeLists.txt", "project(pkg)");
+    writeText(rootB / "pkg" / "sub" / "code.cpp", "int main() { return 0; }");
+    const std::vector<ScanRecord> records = scanRoots({rootA, rootB});
+    DedupState state;
+
+    DedupRequest request;
+    request.mode = DedupMode::MoveDuplicates;
+    request.primaryFolder = rootA;
+    request.segregationFolder = segregation;
+
+    // Default: no selection and no folder moves.
+    const DedupResult kept = applyDeduplication(request, records, state);
+    BOOST_REQUIRE(kept.ok);
+    BOOST_CHECK_EQUAL(kept.movedFolders, 0U);
+    BOOST_CHECK_EQUAL(kept.movedFiles, 0U);
+    BOOST_CHECK(std::filesystem::exists(rootB / "pkg" / "sub" / "code.cpp"));
+    BOOST_CHECK(!state.hasHistory());
+
+    // With selection, the complete duplicate folder moves as one unit.
+    DedupRequest selected = request;
+    selected.atomicFolderMoves.push_back(rootB / "pkg");
+    const DedupResult moved = applyDeduplication(selected, records, state);
+    BOOST_REQUIRE(moved.ok);
+    BOOST_CHECK(moved.failures.empty());
+    BOOST_CHECK_EQUAL(moved.movedFolders, 1U);
+    BOOST_CHECK_EQUAL(moved.movedFiles, 0U);
+    BOOST_CHECK(!std::filesystem::exists(rootB / "pkg"));
+    BOOST_CHECK(std::filesystem::exists(rootA / "pkg" / "sub" / "code.cpp"));
+    BOOST_CHECK(std::filesystem::exists(segregation / "rootB" / "pkg" / "sub" / "code.cpp"));
+    BOOST_REQUIRE_EQUAL(state.history.size(), 1U);
+    BOOST_CHECK(state.history.back().moved.front().isDirectory);
+
+    const DedupResult undone = undoLastDeduplication(state);
+    BOOST_REQUIRE(undone.ok);
+    BOOST_CHECK(std::filesystem::exists(rootB / "pkg" / "sub" / "code.cpp"));
+    BOOST_CHECK(!std::filesystem::exists(segregation / "rootB" / "pkg"));
+}
+
+BOOST_AUTO_TEST_CASE(unique_mode_does_not_move_files_out_of_atomic_folder) {
+    test::TempDirectory temp;
+    const auto root = temp.path() / "root";
+    const auto segregation = temp.path() / "segregation";
+    writeText(root / "repo" / ".git" / "HEAD", "ref: refs/heads/main");
+    writeText(root / "repo" / "tracked.txt", "tracked");
+    writeText(root / "plain.txt", "plain unique");
+    const std::vector<ScanRecord> records = scanRoots({root});
+    DedupState state;
+    DedupRequest request;
+    request.mode = DedupMode::MoveUniqueToSegregation;
+    request.primaryFolder = root;
+    request.segregationFolder = segregation;
+    const DedupResult result = applyDeduplication(request, records, state);
+    BOOST_REQUIRE(result.ok);
+    BOOST_CHECK(std::filesystem::exists(root / "repo" / "tracked.txt"));
+    BOOST_CHECK(!std::filesystem::exists(root / "plain.txt"));
+    BOOST_CHECK(std::filesystem::exists(segregation / "root" / "plain.txt"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace dupli

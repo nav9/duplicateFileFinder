@@ -73,32 +73,32 @@ BOOST_AUTO_TEST_CASE(hashing_resizes_and_hashes_with_every_algorithm) {
     BOOST_REQUIRE(cv::imwrite(baseFile.string(), makePattern(120, 160)));
 
     for (const ImageHashAlgorithm algorithm : allImageHashAlgorithms()) {
-        const ImageHashResult full = computeImageHash(baseFile, algorithm, 1.0);
+        const ImageHashResult full = computeImageHash(baseFile, algorithm, 24);
         BOOST_REQUIRE(full.ok);
         BOOST_CHECK(full.algorithm == algorithm);
-        BOOST_CHECK_EQUAL(full.imageWidth, 160);
-        BOOST_CHECK_EQUAL(full.imageHeight, 120);
+        BOOST_CHECK_EQUAL(full.imageWidth, 24);
+        BOOST_CHECK_EQUAL(full.imageHeight, 24);
         BOOST_CHECK(!full.hash.empty());
         BOOST_CHECK(full.hashRows > 0);
         BOOST_CHECK(full.hashCols > 0);
 
-        const ImageHashResult half = computeImageHash(baseFile, algorithm, 0.5);
+        const ImageHashResult half = computeImageHash(baseFile, algorithm, 16);
         BOOST_REQUIRE(half.ok);
-        BOOST_CHECK_EQUAL(half.imageWidth, 80);
-        BOOST_CHECK_EQUAL(half.imageHeight, 60);
+        BOOST_CHECK_EQUAL(half.imageWidth, 16);
+        BOOST_CHECK_EQUAL(half.imageHeight, 16);
         BOOST_CHECK(!half.hash.empty());
     }
 
     const ImageHashResult badRatio =
-        computeImageHash(baseFile, ImageHashAlgorithm::PHash, 0.0);
+        computeImageHash(baseFile, ImageHashAlgorithm::PHash, 0);
     BOOST_CHECK(!badRatio.ok);
     BOOST_CHECK(!badRatio.error.empty());
     const ImageHashResult tooLarge =
-        computeImageHash(baseFile, ImageHashAlgorithm::PHash, 1.5);
+        computeImageHash(baseFile, ImageHashAlgorithm::PHash, 5000);
     BOOST_CHECK(!tooLarge.ok);
 
     const ImageHashResult missing =
-        computeImageHash(temp.path() / "missing.png", ImageHashAlgorithm::PHash, 1.0);
+        computeImageHash(temp.path() / "missing.png", ImageHashAlgorithm::PHash, 24);
     BOOST_CHECK(!missing.ok);
     BOOST_CHECK(!missing.error.empty());
 
@@ -107,7 +107,7 @@ BOOST_AUTO_TEST_CASE(hashing_resizes_and_hashes_with_every_algorithm) {
         std::ofstream output(notImage);
         output << "this is not an image";
     }
-    const ImageHashResult invalid = computeImageHash(notImage, ImageHashAlgorithm::PHash, 1.0);
+    const ImageHashResult invalid = computeImageHash(notImage, ImageHashAlgorithm::PHash, 24);
     BOOST_CHECK(!invalid.ok);
     BOOST_CHECK(!invalid.error.empty());
 }
@@ -125,9 +125,9 @@ BOOST_AUTO_TEST_CASE(resized_images_match_and_different_images_do_not_match) {
     BOOST_REQUIRE(cv::imwrite(otherFile.string(), makeOther(120, 160)));
 
     for (const ImageHashAlgorithm algorithm : allImageHashAlgorithms()) {
-        const ImageHashResult baseHash = computeImageHash(baseFile, algorithm, 1.0);
-        const ImageHashResult smallHash = computeImageHash(smallFile, algorithm, 1.0);
-        const ImageHashResult otherHash = computeImageHash(otherFile, algorithm, 1.0);
+        const ImageHashResult baseHash = computeImageHash(baseFile, algorithm, 24);
+        const ImageHashResult smallHash = computeImageHash(smallFile, algorithm, 24);
+        const ImageHashResult otherHash = computeImageHash(otherFile, algorithm, 24);
         BOOST_REQUIRE(baseHash.ok);
         BOOST_REQUIRE(smallHash.ok);
         BOOST_REQUIRE(otherHash.ok);
@@ -143,8 +143,8 @@ BOOST_AUTO_TEST_CASE(resized_images_match_and_different_images_do_not_match) {
         BOOST_CHECK_LT(different.similarity, 0.8);
 
         // The same resize ratio keeps the resized images a match.
-        const ImageHashResult baseHalf = computeImageHash(baseFile, algorithm, 0.5);
-        const ImageHashResult smallHalf = computeImageHash(smallFile, algorithm, 0.5);
+        const ImageHashResult baseHalf = computeImageHash(baseFile, algorithm, 16);
+        const ImageHashResult smallHalf = computeImageHash(smallFile, algorithm, 16);
         BOOST_REQUIRE(baseHalf.ok);
         BOOST_REQUIRE(smallHalf.ok);
         const ImageHashScore halfMatch = compareImageHashes(baseHalf, smallHalf);
@@ -152,9 +152,9 @@ BOOST_AUTO_TEST_CASE(resized_images_match_and_different_images_do_not_match) {
         BOOST_CHECK(halfMatch.match);
     }
 
-    const ImageHashResult pHash = computeImageHash(baseFile, ImageHashAlgorithm::PHash, 1.0);
+    const ImageHashResult pHash = computeImageHash(baseFile, ImageHashAlgorithm::PHash, 24);
     const ImageHashResult averageHash =
-        computeImageHash(baseFile, ImageHashAlgorithm::AverageHash, 1.0);
+        computeImageHash(baseFile, ImageHashAlgorithm::AverageHash, 24);
     const ImageHashScore mixed = compareImageHashes(pHash, averageHash);
     BOOST_CHECK(!mixed.ok);
     BOOST_CHECK(!mixed.error.empty());
@@ -173,7 +173,7 @@ BOOST_AUTO_TEST_CASE(compare_image_files_reports_every_pair_size_and_error) {
     BOOST_REQUIRE(cv::imwrite(otherFile.string(), makeOther(120, 160)));
 
     const std::vector<ImageHashAlgorithm>& algorithms = allImageHashAlgorithms();
-    const std::vector<double> ratios{1.0, 0.5};
+    const std::vector<int> ratios{24, 16};
     const ImageComparisonReport report =
         compareImageFiles({baseFile, smallFile, otherFile}, algorithms, ratios);
     BOOST_CHECK_EQUAL(report.imageCount, 3U);
@@ -184,17 +184,17 @@ BOOST_AUTO_TEST_CASE(compare_image_files_reports_every_pair_size_and_error) {
     bool foundDifferent = false;
     bool foundHalfSize = false;
     for (const ImagePairComparison& pair : report.pairs) {
-        if (pair.algorithm == ImageHashAlgorithm::PHash && pair.resizeRatio == 1.0 &&
+        if (pair.algorithm == ImageHashAlgorithm::PHash && pair.hashSize == 24 &&
             pair.first == 0U && pair.second == 1U) {
             BOOST_CHECK(pair.match);
             foundMatch = true;
         }
-        if (pair.algorithm == ImageHashAlgorithm::PHash && pair.resizeRatio == 1.0 &&
+        if (pair.algorithm == ImageHashAlgorithm::PHash && pair.hashSize == 24 &&
             pair.first == 0U && pair.second == 2U) {
             BOOST_CHECK(!pair.match);
             foundDifferent = true;
         }
-        if (pair.algorithm == ImageHashAlgorithm::ColorMomentHash && pair.resizeRatio == 0.5 &&
+        if (pair.algorithm == ImageHashAlgorithm::ColorMomentHash && pair.hashSize == 16 &&
             pair.first == 0U && pair.second == 1U) {
             BOOST_CHECK(pair.match);
             foundHalfSize = true;
@@ -206,7 +206,7 @@ BOOST_AUTO_TEST_CASE(compare_image_files_reports_every_pair_size_and_error) {
 
     const ImageComparisonReport withError =
         compareImageFiles({baseFile, temp.path() / "missing.png"},
-                          {ImageHashAlgorithm::PHash}, {1.0});
+                          {ImageHashAlgorithm::PHash}, {24});
     BOOST_CHECK(withError.pairs.empty());
     BOOST_REQUIRE_EQUAL(withError.errors.size(), 1U);
     BOOST_CHECK(withError.errors.front().find("missing.png") != std::string::npos);

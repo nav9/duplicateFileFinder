@@ -102,6 +102,11 @@ headerbar .title {
     color: @textStrong;
 }
 
+.page-hint {
+    font-size: 11px;
+    color: @muted;
+}
+
 .page-description {
     font-size: 11px;
     color: @muted;
@@ -195,7 +200,7 @@ button.header-icon-button:active {
 }
 
 .drop-zone-hint {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
@@ -234,7 +239,7 @@ button.browse-button:active {
 }
 
 .feedback-label {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
 }
 
@@ -262,7 +267,7 @@ button.browse-button:active {
 }
 
 .workspace-meta {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
@@ -270,7 +275,7 @@ button.small-button {
     min-height: 22px;
     padding: 0 8px;
     border-radius: 6px;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     background-image: none;
     background-color: @surface;
@@ -309,17 +314,17 @@ button.danger-button {
 }
 
 .scan-detail {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
 .scan-muted {
-    font-size: 9px;
+    font-size: 11px;
     color: @muted;
 }
 
 .scan-report {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
     background-color: @surface;
     border: 1px solid @border;
@@ -340,7 +345,7 @@ button.danger-button {
 }
 
 .dedup-status {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
     background-color: @surface;
     border: 1px solid @accent;
@@ -355,12 +360,12 @@ button.danger-button {
 }
 
 .dedup-hint {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
 .dedup-feedback {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
     background-color: @surface;
     border: 1px solid @border;
@@ -431,7 +436,7 @@ entry {
 }
 
 .result-feedback {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
 }
 
@@ -454,7 +459,7 @@ button.result-file-button {
     min-height: 20px;
     padding: 1px 4px;
     border-radius: 4px;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 500;
     background-image: none;
     background-color: transparent;
@@ -506,13 +511,13 @@ button.file-view-button {
 }
 
 .file-preview-size {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
 .file-preview-note,
 .file-preview-empty {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
@@ -525,16 +530,16 @@ textview.file-preview-text-view,
 textview.file-preview-text-view text {
     background-color: @background;
     color: @text;
-    font-size: 10px;
+    font-size: 11px;
 }
 
 .file-details-expander {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
 .file-detail-label {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -561,7 +566,7 @@ textview.file-preview-text-view text {
 }
 
 .image-test-files {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -574,7 +579,7 @@ textview.image-test-results-view,
 textview.image-test-results-view text {
     background-color: @background;
     color: @text;
-    font-size: 10px;
+    font-size: 11px;
 }
 
 .image-results-scroll {
@@ -584,7 +589,7 @@ textview.image-test-results-view text {
 }
 
 .image-column-meta {
-    font-size: 10px;
+    font-size: 11px;
     color: @muted;
 }
 
@@ -596,7 +601,7 @@ textview.image-test-results-view text {
 }
 
 .image-folder-name {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -607,7 +612,7 @@ textview.image-test-results-view text {
 }
 
 .image-thumbnail-placeholder {
-    font-size: 9px;
+    font-size: 11px;
     color: @muted;
 }
 
@@ -686,7 +691,7 @@ button.separator-move-button {
 }
 
 .transfer-failure-reason {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
 }
 
@@ -749,7 +754,7 @@ textview.sentence-results-view text {
 }
 
 .paste-warning {
-    font-size: 10px;
+    font-size: 11px;
     color: @feedback;
 }
 
@@ -783,7 +788,7 @@ button.thin-button {
     min-height: 16px;
     padding: 0 5px;
     border-radius: 4px;
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 600;
     background-image: none;
     background-color: @surface;
@@ -831,16 +836,16 @@ button.modal-close-button:hover {
     min-height: 20px;
     min-width: 60px;
     padding: 0 6px;
-    font-size: 10px;
+    font-size: 11px;
 }
 
 .result-folder-name {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
 .result-folder-expander {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -864,7 +869,7 @@ button.modal-close-button:hover {
 }
 
 .result-file-name {
-    font-size: 9px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -873,12 +878,12 @@ button.modal-close-button:hover {
 }
 
 .result-file-status {
-    font-size: 8px;
+    font-size: 11px;
     color: @muted;
 }
 
 .sentence-file-path {
-    font-size: 10px;
+    font-size: 11px;
     color: @text;
 }
 
@@ -887,6 +892,124 @@ button.paste-remove-button {
     min-height: 18px;
     min-width: 18px;
     padding: 0;
+}
+
+button.grey-button {
+    background-image: none;
+    background-color: #5f6368;
+    color: #ffffff;
+    border: 1px solid #424242;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.grey-button:hover {
+    background-color: #424242;
+}
+
+button.green-button,
+button.start-search-button {
+    background-image: none;
+    background-color: #2e7d32;
+    color: #ffffff;
+    border: 1px solid #1b5e20;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.green-button:hover,
+button.start-search-button:hover {
+    background-color: #1b5e20;
+}
+
+button.green-button:active,
+button.start-search-button:active {
+    background-color: #144a18;
+}
+
+button.green-button:disabled,
+button.start-search-button:disabled {
+    opacity: 0.45;
+}
+
+.result-tabs tab {
+    font-weight: 700;
+}
+
+.result-folder-row {
+    padding: 2px 0;
+}
+
+.result-row-click {
+    border-radius: 4px;
+}
+
+.result-row-click.result-row-selected,
+.result-folder-row.result-row-selected {
+    background-color: @surfaceHover;
+}
+
+.duplicate-set-section {
+    border-top: 1px solid @rowBorder;
+    padding-top: 6px;
+    margin-top: 4px;
+}
+
+.duplicate-set-heading {
+    font-size: 12px;
+    color: @textStrong;
+}
+
+.folder-icon-text {
+    color: #ff9800;
+}
+
+.image-text-warning {
+    color: #ef6c00;
+    font-weight: 700;
+}
+
+.report-entry {
+    font-size: 11px;
+    color: @text;
+}
+
+.atomic-section {
+    border-top: 2px solid @rowBorder;
+    padding-top: 6px;
+    margin-top: 4px;
+}
+
+.atomic-heading {
+    font-weight: 700;
+    font-size: 12px;
+    color: @textStrong;
+}
+
+.atomic-intro {
+    font-size: 11px;
+    color: @muted;
+}
+
+.atomic-row {
+    border-bottom: 1px solid @rowBorder;
+    padding: 4px 0;
+}
+
+.atomic-folder-name {
+    font-weight: 700;
+    font-size: 11px;
+}
+
+.atomic-tag {
+    font-size: 11px;
+    color: #ef6c00;
+    font-weight: 700;
+}
+
+.atomic-status {
+    font-size: 11px;
+    color: @text;
 }
 )css";
 

@@ -8,10 +8,14 @@
 #include <set>
 #include <sstream>
 
+#include <cstdlib>
+
 #include <opencv2/core.hpp>
+#include <opencv2/dnn.hpp>
 #include <opencv2/img_hash.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/text/ocr.hpp>
 
 namespace dupli {
 namespace {
@@ -77,8 +81,8 @@ ImageHashScore scoreFromCompare(ImageHashAlgorithm algorithm, double compareValu
     return score;
 }
 
-bool validRatio(double ratio) {
-    return std::isfinite(ratio) && ratio >= 0.01 && ratio <= 1.0;
+bool validSize(int size) {
+    return size >= 1 && size <= 4096;
 }
 
 } // namespace
@@ -141,16 +145,16 @@ const std::vector<ImageHashAlgorithm>& allImageHashAlgorithms() {
 }
 
 ImageHashResult computeImageHash(const std::filesystem::path& file,
-                                 ImageHashAlgorithm algorithm, double resizeRatio) {
+                                 ImageHashAlgorithm algorithm, int hashSize) {
     ImageHashResult result;
     result.algorithm = algorithm;
-    result.resizeRatio = resizeRatio;
+    result.hashSize = hashSize;
     if (file.empty()) {
         result.error = "No image file was given.";
         return result;
     }
-    if (!validRatio(resizeRatio)) {
-        result.error = "The resize ratio must be between 0.01 and 1.0.";
+    if (!validSize(hashSize)) {
+        result.error = "The hash size must be between 1 and 4096 pixels.";
         return result;
     }
 
@@ -160,15 +164,9 @@ ImageHashResult computeImageHash(const std::filesystem::path& file,
             result.error = "Cannot read image file: " + file.string();
             return result;
         }
-        if (resizeRatio < 0.999999) {
-            const int width =
-                std::max(1, static_cast<int>(std::lround(image.cols * resizeRatio)));
-            const int height =
-                std::max(1, static_cast<int>(std::lround(image.rows * resizeRatio)));
-            cv::Mat resized;
-            cv::resize(image, resized, cv::Size(width, height), 0.0, 0.0, cv::INTER_AREA);
-            image = resized;
-        }
+        cv::Mat resized;
+        cv::resize(image, resized, cv::Size(hashSize, hashSize), 0.0, 0.0, cv::INTER_AREA);
+        image = resized;
         result.imageWidth = image.cols;
         result.imageHeight = image.rows;
 
@@ -224,7 +222,7 @@ ImageHashScore compareImageHashes(const ImageHashResult& first, const ImageHashR
 
 ImageComparisonReport compareImageFiles(const std::vector<std::filesystem::path>& files,
                                         const std::vector<ImageHashAlgorithm>& algorithms,
-                                        const std::vector<double>& ratios) {
+                                        const std::vector<int>& sizes) {
     ImageComparisonReport report;
     report.imageCount = files.size();
 
@@ -234,15 +232,15 @@ ImageComparisonReport compareImageFiles(const std::vector<std::filesystem::path>
     };
 
     for (const ImageHashAlgorithm algorithm : algorithms) {
-        for (const double ratio : ratios) {
+        for (const int size : sizes) {
             std::vector<ValidHash> hashes;
             for (std::size_t index = 0U; index < files.size(); ++index) {
-                ImageHashResult hash = computeImageHash(files[index], algorithm, ratio);
+                ImageHashResult hash = computeImageHash(files[index], algorithm, size);
                 if (!hash.ok) {
                     std::ostringstream error;
                     error << "Cannot hash " << files[index].filename().string() << " with "
-                          << imageHashAlgorithmName(algorithm) << " at size "
-                          << std::fixed << ratio << ": " << hash.error;
+                          << imageHashAlgorithmName(algorithm) << " at size " << size << "px: "
+                          << hash.error;
                     report.errors.push_back(error.str());
                     continue;
                 }
@@ -260,7 +258,7 @@ ImageComparisonReport compareImageFiles(const std::vector<std::filesystem::path>
                     pair.first = hashes[first].index;
                     pair.second = hashes[second].index;
                     pair.algorithm = algorithm;
-                    pair.resizeRatio = ratio;
+                    pair.hashSize = size;
                     pair.similarity = score.similarity;
                     pair.match = score.match;
                     report.pairs.push_back(pair);
@@ -282,6 +280,128 @@ bool isImageFile(const std::filesystem::path& file) {
         ".webp", ".ppm", ".pgm", ".pbm", ".jp2",
     };
     return extensions.count(extension) > 0U;
+}
+
+std::filesystem::path textDetectorModelPath() {
+    if (const char* env = std::getenv("DUPLI_TEXT_MODEL")) {
+        if (env[0] != '\0') {
+            return std::filesystem::path(env);
+        }
+    }
+    std::error_code error;
+    const std::filesystem::path home = std::getenv("HOME") != nullptr
+                                           ? std::filesystem::path(std::getenv("HOME"))
+                                           : std::filesystem::path();
+    if (!home.empty()) {
+        const std::filesystem::path dataDir =
+            home / ".local" / "share" / "dupli-finder" / "models";
+        for (const char* name : {"frozen_east_text_detection.pb", "DB_TD500_resnet50.onnx",
+                                 "text_detector.onnx", "east.onnx"}) {
+            const std::filesystem::path candidate = dataDir / name;
+            if (std::filesystem::exists(candidate, error) && !error) {
+                return candidate;
+            }
+        }
+    }
+    return {};
+}
+
+ImageTextResult detectImageText(const std::filesystem::path& file) {
+    ImageTextResult result;
+    const std::filesystem::path modelPath = textDetectorModelPath();
+    if (modelPath.empty()) {
+        result.error =
+            "No EAST/DB text detector model is installed. Set DUPLI_TEXT_MODEL or put "
+            "frozen_east_text_detection.pb or DB_TD500_resnet50.onnx in ~/.local/share/"
+            "dupli-finder/models.";
+        return result;
+    }
+    try {
+        cv::Mat image = cv::imread(file.string(), cv::IMREAD_COLOR);
+        if (image.empty()) {
+            result.error = "Cannot read image file: " + file.string();
+            return result;
+        }
+        cv::dnn::Net net = modelPath.extension() == ".onnx"
+                               ? cv::dnn::readNetFromONNX(modelPath.string())
+                               : cv::dnn::readNetFromTensorflow(modelPath.string());
+        if (net.empty()) {
+            result.error = "Cannot load text detector model: " + modelPath.string();
+            return result;
+        }
+        const int width = 320;
+        const int height = 320;
+        const int sourceWidth = image.cols;
+        const int sourceHeight = image.rows;
+        cv::Mat resized;
+        cv::resize(image, resized, cv::Size(width, height), 0.0, 0.0, cv::INTER_AREA);
+        cv::Mat blob = cv::dnn::blobFromImage(resized, 1.0, cv::Size(width, height),
+                                              cv::Scalar(123.68, 116.78, 103.94), true, false);
+        net.setInput(blob);
+        std::vector<std::string> outNames = net.getUnconnectedOutLayersNames();
+        std::vector<cv::Mat> outputs;
+        net.forward(outputs, outNames);
+        std::vector<cv::Rect> boxes;
+        for (const cv::Mat& output : outputs) {
+            if (output.dims != 4 || output.size[3] != 4) {
+                continue;
+            }
+            cv::Mat scores = output.reshape(1, output.size[2]);
+            for (int row = 0; row < scores.rows; ++row) {
+                const float* rowPtr = scores.ptr<float>(row);
+                if (rowPtr[4] < 0.5F) {
+                    continue;
+                }
+                const int x1 = static_cast<int>((rowPtr[0] - rowPtr[2] / 2.0F) * sourceWidth);
+                const int y1 = static_cast<int>((rowPtr[1] - rowPtr[3] / 2.0F) * sourceHeight);
+                const int x2 = static_cast<int>((rowPtr[0] + rowPtr[2] / 2.0F) * sourceWidth);
+                const int y2 = static_cast<int>((rowPtr[1] + rowPtr[3] / 2.0F) * sourceHeight);
+                const cv::Rect box = cv::Rect(cv::Point(std::max(0, x1), std::max(0, y1)),
+                                              cv::Point(std::min(sourceWidth, x2),
+                                                        std::min(sourceHeight, y2)));
+                if (box.width > 2 && box.height > 2) {
+                    boxes.push_back(box);
+                }
+            }
+        }
+        if (boxes.empty()) {
+            result.ok = true;
+            result.hasText = false;
+            return result;
+        }
+        result.ok = true;
+        result.hasText = true;
+        for (const cv::Rect& box : boxes) {
+            result.regions.push_back(std::to_string(box.x) + "," + std::to_string(box.y) + "," +
+                                     std::to_string(box.width) + "x" +
+                                     std::to_string(box.height));
+        }
+        try {
+            cv::Ptr<cv::text::OCRTesseract> ocr = cv::text::OCRTesseract::create();
+            for (const cv::Rect& box : boxes) {
+                std::string text;
+                std::vector<cv::Rect> words;
+                std::vector<std::string> wordTexts;
+                cv::Mat crop = image(box).clone();
+                ocr->run(crop, text, &words, &wordTexts);
+                if (!text.empty()) {
+                    if (!result.text.empty()) {
+                        result.text += ' ';
+                    }
+                    result.text += text;
+                }
+            }
+        } catch (const cv::Exception&) {
+            // Text regions were found but OCR is not available on this system.
+        }
+    } catch (const cv::Exception& exception) {
+        result.ok = false;
+        result.error = std::string("OpenCV error: ") + exception.what();
+    } catch (const std::exception& exception) {
+        result.ok = false;
+        result.error = exception.what();
+    }
+    return result;
 }
 
 namespace {
@@ -315,8 +435,10 @@ bool hashFileBlake3(const std::filesystem::path& file, HashBytes& out, std::uint
 } // namespace
 
 ImageScanResult scanImageFolders(const std::vector<std::filesystem::path>& folders,
-                                 ImageHashAlgorithm algorithm, double resizeRatio) {
+                                 ImageHashAlgorithm algorithm, int hashSize, bool checkText) {
     ImageScanResult result;
+    result.textChecked = checkText;
+    result.atomicFolders = detectAtomicFolderUnits(folders);
     std::vector<std::filesystem::path> files;
     std::set<std::string> seen;
 
@@ -372,11 +494,21 @@ ImageScanResult scanImageFolders(const std::vector<std::filesystem::path>& folde
             result.errors.push_back("Cannot hash " + file.string() + ": " + hashError);
             continue;
         }
-        entry.hash = computeImageHash(file, algorithm, resizeRatio);
+        entry.hash = computeImageHash(file, algorithm, hashSize);
         if (!entry.hash.ok) {
             result.errors.push_back("Cannot hash image " + file.string() + ": " +
                                     entry.hash.error);
             continue;
+        }
+        if (checkText) {
+            const ImageTextResult text = detectImageText(file);
+            if (text.ok) {
+                entry.record.hasText = text.hasText;
+                entry.record.extractedText = text.text;
+            } else {
+                result.errors.push_back("Text detection failed for " + file.string() + ": " +
+                                        text.error);
+            }
         }
         entries.push_back(std::move(entry));
     }

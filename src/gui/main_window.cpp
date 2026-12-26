@@ -1,6 +1,7 @@
 #include "gui/main_window.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -16,6 +17,9 @@
 #include <gdkmm/pixbuf.h>
 #include <giomm/appinfo.h>
 #include <glibmm/convert.h>
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "core/app/safe_action.hpp"
 #include "core/media/media_preview.hpp"
@@ -116,11 +120,13 @@ std::string workspaceMetaText(const Workspace& workspace) {
 } // namespace
 
 MainWindow::MainWindow(AppController& controller, RotatingFileLogger& logger,
-                       WorkspaceStore& workspaces, AppSettings& settings)
+                       WorkspaceStore& workspaces, AppSettings& settings,
+                       bool showStartupPrompt)
     : m_controller(controller),
       m_logger(logger),
       m_workspaces(workspaces),
       m_settings(settings),
+      m_showStartupPrompt(showStartupPrompt),
       m_folderPicker(*this, m_duplicateFolders, m_logger),
       m_resizeGrip(*this),
       m_resultsView(m_logger),
@@ -159,15 +165,21 @@ MainWindow::MainWindow(AppController& controller, RotatingFileLogger& logger,
                           std::string(imageHashAlgorithmName(m_imageAlgorithm)));
         }
     });
-    m_imageRatioSpin.signal_value_changed().connect([this] {
-        m_imageResizeRatio = m_imageRatioSpin.get_value();
-        std::ostringstream ratio;
-        ratio << std::fixed << std::setprecision(2) << m_imageResizeRatio;
-        m_logger.info("Image resize ratio set to " + ratio.str());
+    m_imageSizeCombo.signal_changed().connect([this] {
+        runSafely("change image hash size", m_logger, [this] { updateImageSizeControls(); });
+    });
+    m_imageCustomSizeSpin.signal_value_changed().connect([this] {
+        runSafely("change custom image hash size", m_logger,
+                  [this] { updateImageSizeControls(); });
+    });
+    m_imageTextCheck.signal_toggled().connect([this] {
+        m_logger.info(std::string("Check for text in image ") +
+                      (m_imageTextCheck.get_active() ? "enabled" : "disabled"));
     });
     m_convertWebpCheck.signal_toggled().connect([this] {
         m_logger.info(std::string("WebP to PNG conversion option ") +
                       (m_convertWebpCheck.get_active() ? "enabled" : "disabled"));
+        updateWebpControls();
     });
     m_webpBackupBrowseButton.signal_clicked().connect([this] {
         runSafely("choose WebP backup folder", m_logger,
@@ -181,20 +193,40 @@ MainWindow::MainWindow(AppController& controller, RotatingFileLogger& logger,
     }
     updateStartButton();
     updateWebpControls();
+    updateImageSizeControls();
     refreshWorkspaceList();
     m_observerId = m_controller.addObserver([this](Page page) { applyCurrentPage(page); });
     applyCurrentPage(m_controller.currentPage());
     m_logger.info("Workspace folder: " + m_workspaces.root().string() + "; OpenCV " +
                   opencvVersion());
+    Glib::signal_idle().connect([this] {
+        maybeShowContinuePrompt();
+        return false;
+    });
 }
 
 MainWindow::~MainWindow() {
+    m_helpDialog.reset();
+    m_continueDialog.reset();
     m_scanPollConnection.disconnect();
     m_workspaceRefreshConnection.disconnect();
     stopAndJoinWorkspaceLoad();
     stopAndJoinScan();
     stopWorkspaceSaveWorker();
     m_controller.removeObserver(m_observerId);
+}
+
+void MainWindow::on_hide() {
+    if (m_continueDialog) {
+        gui::hideWindow(*m_continueDialog);
+    }
+    if (m_helpDialog) {
+        gui::hideWindow(*m_helpDialog);
+    }
+    if (m_reportDialog) {
+        gui::hideWindow(*m_reportDialog);
+    }
+    Gtk::ApplicationWindow::on_hide();
 }
 
 void MainWindow::showWindow() {
@@ -230,7 +262,8 @@ void MainWindow::buildLayout() {
     set_size_request(minWidth, minHeight);
 
     m_headerTitle.set_text("Duplicate File Finder");
-    addCssClass(m_headerTitle, "title");
+    gui::addCssClass(m_headerTitle, "title");
+    gui::setInitiallyHidden(m_headerTitle);
 #if DUPLI_GTKMM_MAJOR >= 4
     m_header.set_title_widget(m_headerTitle);
 #else
@@ -263,11 +296,24 @@ void MainWindow::buildLayout() {
     });
     m_header.pack_end(m_headerCloseButton);
 
+    // Settings and help are icon-only buttons at the top right of the screen.
+    configureHeaderIconButton(m_settingsButton, "Settings", "emblem-system");
+    m_settingsButton.signal_clicked().connect([this] {
+        runSafely("open settings page", m_logger, [this] { m_controller.openSettings(); });
+    });
+    m_header.pack_end(m_settingsButton);
+
+    configureHeaderIconButton(m_helpButton, "Help", "help-about");
+    m_helpButton.signal_clicked().connect([this] {
+        runSafely("open help", m_logger, [this] { openHelpDialog(); });
+    });
+    m_header.pack_end(m_helpButton);
+
     m_proceedButton.set_label("Proceed");
     m_proceedButton.set_tooltip_text("Collect unique sentences from all sources");
     m_proceedButton.set_valign(gui::kAlignCenter);
-    addCssClass(m_proceedButton, "small-button");
-    addCssClass(m_proceedButton, "proceed-button");
+    gui::addCssClass(m_proceedButton, "small-button");
+    gui::addCssClass(m_proceedButton, "proceed-button");
     m_proceedButton.signal_clicked().connect([this] {
         runSafely("proceed with unique sentences", m_logger, [this] { onProceedClicked(); });
     });
@@ -276,23 +322,23 @@ void MainWindow::buildLayout() {
     m_dedupButton.set_label("De-duplication settings");
     m_dedupButton.set_tooltip_text("Change how duplicates and unique files move");
     m_dedupButton.set_valign(gui::kAlignCenter);
-    addCssClass(m_dedupButton, "small-button");
-    addCssClass(m_dedupButton, "dedup-button");
+    gui::addCssClass(m_dedupButton, "small-button");
+    gui::addCssClass(m_dedupButton, "dedup-button");
+    gui::addCssClass(m_dedupButton, "grey-button");
     m_dedupButton.signal_clicked().connect([this] {
         runSafely("open de-duplication dialog", m_logger, [this] { openDedupDialog(); });
     });
-    m_header.pack_end(m_dedupButton);
     gui::setInitiallyHidden(m_dedupButton);
 
     m_undoDedupButton.set_label("Undo de-duplication");
     m_undoDedupButton.set_tooltip_text("Move the items of the last de-duplication back");
     m_undoDedupButton.set_valign(gui::kAlignCenter);
-    addCssClass(m_undoDedupButton, "small-button");
-    addCssClass(m_undoDedupButton, "undo-dedup-button");
+    gui::addCssClass(m_undoDedupButton, "small-button");
+    gui::addCssClass(m_undoDedupButton, "undo-dedup-button");
+    gui::addCssClass(m_undoDedupButton, "grey-button");
     m_undoDedupButton.signal_clicked().connect([this] {
         runSafely("undo de-duplication", m_logger, [this] { onUndoDedupClicked(); });
     });
-    m_header.pack_end(m_undoDedupButton);
     gui::setInitiallyHidden(m_undoDedupButton);
     set_titlebar(m_header);
 
@@ -364,9 +410,10 @@ void MainWindow::buildHomePage() {
     m_homePage.set_hexpand(true);
     m_homePage.set_vexpand(true);
 
-    // Saved workspaces are hidden when none exist and start collapsed.
-    m_workspaceExpander.set_label("Saved workspaces");
-    addCssClass(m_workspaceExpander, "workspace-expander");
+    // Past workspaces include the import button and stay visible.
+    m_workspaceExpander.set_label("Past Workspaces");
+    m_workspaceExpander.set_margin_top(32);
+    gui::addCssClass(m_workspaceExpander, "workspace-expander");
     m_workspaceBox.set_orientation(gui::kOrientationVertical);
     m_workspaceBox.set_spacing(4);
     m_workspaceBox.set_margin_start(4);
@@ -376,7 +423,7 @@ void MainWindow::buildHomePage() {
 
     m_workspaceListBox.set_selection_mode(gui::kSelectionNone);
     m_workspaceListBox.set_hexpand(true);
-    addCssClass(m_workspaceListBox, "workspace-list");
+    gui::addCssClass(m_workspaceListBox, "workspace-list");
 #if DUPLI_GTKMM_MAJOR >= 4
     m_workspaceScroll.set_child(m_workspaceListBox);
     m_workspaceExpander.set_child(m_workspaceBox);
@@ -387,27 +434,33 @@ void MainWindow::buildHomePage() {
     m_workspaceScroll.set_policy(gui::kPolicyAutomatic, gui::kPolicyAutomatic);
     m_workspaceScroll.set_hexpand(true);
     m_workspaceScroll.set_vexpand(false);
-    m_workspaceScroll.set_min_content_height(90);
-    m_workspaceScroll.set_max_content_height(220);
+    m_workspaceScroll.set_min_content_height(180);
+    m_workspaceScroll.set_max_content_height(440);
+    gui::setInitiallyHidden(m_workspaceScroll);
     appendToBox(m_workspaceBox, m_workspaceScroll, false);
-    m_workspaceExpander.set_expanded(false);
-    gui::setInitiallyHidden(m_workspaceExpander);
 
     m_importButton.set_label("Import workspace...");
     m_importButton.set_halign(gui::kAlignCenter);
     m_importButton.set_size_request(300, 30);
-    addCssClass(m_importButton, "action");
-    addCssClass(m_importButton, "action-secondary");
+    gui::addCssClass(m_importButton, "action");
+    gui::addCssClass(m_importButton, "action-secondary");
     m_importButton.signal_clicked().connect([this] {
         runSafely("open import workspace dialog", m_logger,
                   [this] { openImportWorkspaceDialog(); });
     });
+    appendToBox(m_workspaceBox, m_importButton, false);
+    m_workspaceEmptyLabel.set_text("No past workspaces yet.");
+    m_workspaceEmptyLabel.set_xalign(0.0F);
+    gui::setInitiallyHidden(m_workspaceEmptyLabel);
+    gui::addCssClass(m_workspaceEmptyLabel, "empty-label");
+    appendToBox(m_workspaceBox, m_workspaceEmptyLabel, false);
+    m_workspaceExpander.set_expanded(true);
 
     m_duplicateButton.set_label(std::string(AppController::infoFor(Page::DuplicateFiles).title));
     m_duplicateButton.set_halign(gui::kAlignCenter);
     m_duplicateButton.set_size_request(300, 34);
-    addCssClass(m_duplicateButton, "action");
-    addCssClass(m_duplicateButton, "action-primary");
+    gui::addCssClass(m_duplicateButton, "action");
+    gui::addCssClass(m_duplicateButton, "action-primary");
     m_duplicateButton.signal_clicked().connect([this] {
         runSafely("open duplicate files page", m_logger, [this] {
             openNewWorkspace(WorkspaceType::DuplicateFiles, Page::DuplicateFiles);
@@ -417,8 +470,8 @@ void MainWindow::buildHomePage() {
     m_uniqueButton.set_label(std::string(AppController::infoFor(Page::UniqueSentences).title));
     m_uniqueButton.set_halign(gui::kAlignCenter);
     m_uniqueButton.set_size_request(300, 34);
-    addCssClass(m_uniqueButton, "action");
-    addCssClass(m_uniqueButton, "action-secondary");
+    gui::addCssClass(m_uniqueButton, "action");
+    gui::addCssClass(m_uniqueButton, "action-secondary");
     m_uniqueButton.signal_clicked().connect([this] {
         runSafely("open unique sentences page", m_logger, [this] {
             openNewWorkspace(WorkspaceType::UniqueSentences, Page::UniqueSentences);
@@ -429,29 +482,18 @@ void MainWindow::buildHomePage() {
         std::string(AppController::infoFor(Page::ImageDuplicates).title));
     m_imageButton.set_halign(gui::kAlignCenter);
     m_imageButton.set_size_request(300, 34);
-    addCssClass(m_imageButton, "action");
-    addCssClass(m_imageButton, "action-secondary");
+    gui::addCssClass(m_imageButton, "action");
+    gui::addCssClass(m_imageButton, "action-secondary");
     m_imageButton.signal_clicked().connect([this] {
         runSafely("open image duplicate page", m_logger, [this] {
             openNewWorkspace(WorkspaceType::ImageDuplicates, Page::ImageDuplicates);
         });
     });
 
-    m_settingsButton.set_label(std::string(AppController::infoFor(Page::Settings).title));
-    m_settingsButton.set_halign(gui::kAlignCenter);
-    m_settingsButton.set_size_request(300, 34);
-    addCssClass(m_settingsButton, "action");
-    addCssClass(m_settingsButton, "action-secondary");
-    m_settingsButton.signal_clicked().connect([this] {
-        runSafely("open settings page", m_logger, [this] { m_controller.openSettings(); });
-    });
-
-    appendToBox(m_homePage, m_workspaceExpander, false);
-    appendToBox(m_homePage, m_importButton);
     appendToBox(m_homePage, m_duplicateButton);
     appendToBox(m_homePage, m_uniqueButton);
     appendToBox(m_homePage, m_imageButton);
-    appendToBox(m_homePage, m_settingsButton);
+    appendToBox(m_homePage, m_workspaceExpander, false);
 }
 
 void MainWindow::buildDuplicatePage() {
@@ -474,8 +516,10 @@ void MainWindow::buildDuplicatePage() {
     m_startButton.set_label("Start search");
     m_startButton.set_halign(gui::kAlignCenter);
     m_startButton.set_size_request(160, 32);
-    addCssClass(m_startButton, "action");
-    addCssClass(m_startButton, "action-primary");
+    gui::addCssClass(m_startButton, "action");
+    gui::addCssClass(m_startButton, "action-primary");
+    gui::addCssClass(m_startButton, "green-button");
+    gui::addCssClass(m_startButton, "start-search-button");
     m_startButton.signal_clicked().connect([this] {
         runSafely("start duplicate scan", m_logger, [this] { onStartScan(); });
     });
@@ -497,16 +541,28 @@ void MainWindow::buildResultsPage() {
 
     m_resultsTitle.set_text(std::string(info.title));
     m_resultsTitle.set_xalign(0.0F);
-    addCssClass(m_resultsTitle, "page-title");
+    gui::addCssClass(m_resultsTitle, "page-title");
+
+    m_resultsHint.set_text("Double click the folder icons to view duplicates");
+    m_resultsHint.set_xalign(0.0F);
+    gui::addCssClass(m_resultsHint, "page-hint");
+
+    auto& titleBox = gui::makeManaged<Gtk::Box>();
+    titleBox.set_orientation(gui::kOrientationHorizontal);
+    titleBox.set_spacing(8);
+    appendToBox(titleBox, m_resultsTitle);
+    appendToBox(titleBox, m_resultsHint);
 
     auto& headerRow = gui::makeManaged<Gtk::Box>();
     headerRow.set_orientation(gui::kOrientationHorizontal);
     headerRow.set_spacing(6);
+    appendToBox(headerRow, titleBox, true);
 
-    m_searchReportButton.set_label("Search report");
+    m_searchReportButton.set_label("Report");
     m_searchReportButton.set_tooltip_text("Show the report of the last duplicate search");
-    addCssClass(m_searchReportButton, "thin-button");
-    addCssClass(m_searchReportButton, "search-report-button");
+    gui::addCssClass(m_searchReportButton, "thin-button");
+    gui::addCssClass(m_searchReportButton, "search-report-button");
+    gui::addCssClass(m_searchReportButton, "grey-button");
     m_searchReportButton.signal_clicked().connect([this] {
         runSafely("show search report", m_logger, [this] { onSearchReportClicked(); });
     });
@@ -514,31 +570,33 @@ void MainWindow::buildResultsPage() {
     m_dedupNowButton.set_label("De-duplicate now");
     m_dedupNowButton.set_tooltip_text(
         "Apply the de-duplication settings now, including the automatic segregation folder");
-    addCssClass(m_dedupNowButton, "small-button");
-    addCssClass(m_dedupNowButton, "dedup-button");
+    gui::addCssClass(m_dedupNowButton, "small-button");
+    gui::addCssClass(m_dedupNowButton, "dedup-button");
+    gui::addCssClass(m_dedupNowButton, "green-button");
     m_dedupNowButton.signal_clicked().connect([this] {
         runSafely("run de-duplication now", m_logger, [this] { onRunDedupNowClicked(); });
     });
     appendToBox(headerRow, m_searchReportButton);
     appendToBox(headerRow, m_dedupNowButton);
+    appendToBox(headerRow, m_undoDedupButton);
+    appendToBox(headerRow, m_dedupButton);
 
     m_resultsIssues.set_xalign(0.0F);
     m_resultsIssues.set_line_wrap(true);
     m_resultsIssues.set_max_width_chars(110);
-    addCssClass(m_resultsIssues, "scan-report");
+    gui::addCssClass(m_resultsIssues, "scan-report");
     gui::setInitiallyHidden(m_resultsIssues);
 
     m_workspaceLoadLabel.set_xalign(0.0F);
-    addCssClass(m_workspaceLoadLabel, "scan-report");
+    gui::addCssClass(m_workspaceLoadLabel, "scan-report");
     gui::setInitiallyHidden(m_workspaceLoadLabel);
 
     m_dedupStatus.set_xalign(0.0F);
     m_dedupStatus.set_line_wrap(true);
     m_dedupStatus.set_max_width_chars(110);
-    addCssClass(m_dedupStatus, "dedup-status");
+    gui::addCssClass(m_dedupStatus, "dedup-status");
     gui::setInitiallyHidden(m_dedupStatus);
 
-    appendToBox(m_resultsPage, m_resultsTitle);
     appendToBox(m_resultsPage, headerRow);
     appendToBox(m_resultsPage, m_resultsIssues);
     appendToBox(m_resultsPage, m_workspaceLoadLabel);
@@ -550,7 +608,10 @@ void MainWindow::buildUniquePage() {
     m_uniquePage.set_orientation(gui::kOrientationVertical);
     m_uniquePage.set_hexpand(true);
     m_uniquePage.set_vexpand(true);
-    m_sentenceInput.setOnContentChanged([this] { updateProceedButton(); });
+    m_sentenceInput.setOnContentChanged([this] {
+        updateProceedButton();
+        runSafely("save sentence workspace", m_logger, [this] { saveActiveWorkspace(); });
+    });
     // Proceed is in the title row, at the right side of the page.
     gui::appendToBox(m_sentenceInput.titleRow(), m_proceedButton);
     gui::appendToBox(m_uniquePage, m_sentenceInput, true);
@@ -568,7 +629,7 @@ void MainWindow::buildUniqueResultsPage() {
 
     m_uniqueResultsTitle.set_text("Unique sentences");
     m_uniqueResultsTitle.set_xalign(0.0F);
-    addCssClass(m_uniqueResultsTitle, "page-title");
+    gui::addCssClass(m_uniqueResultsTitle, "page-title");
 
     auto& titleRow = gui::makeManaged<Gtk::Box>();
     titleRow.set_orientation(gui::kOrientationHorizontal);
@@ -576,12 +637,12 @@ void MainWindow::buildUniqueResultsPage() {
 
     m_uniqueResultsSummary.set_text("No unique sentences yet.");
     m_uniqueResultsSummary.set_xalign(0.0F);
-    addCssClass(m_uniqueResultsSummary, "page-description");
+    gui::addCssClass(m_uniqueResultsSummary, "page-description");
 
     m_uniqueResultsErrors.set_xalign(0.0F);
     m_uniqueResultsErrors.set_line_wrap(true);
     m_uniqueResultsErrors.set_max_width_chars(95);
-    addCssClass(m_uniqueResultsErrors, "feedback-label");
+    gui::addCssClass(m_uniqueResultsErrors, "feedback-label");
     gui::setInitiallyHidden(m_uniqueResultsErrors);
 
     m_uniqueResultView.set_editable(false);
@@ -591,14 +652,14 @@ void MainWindow::buildUniqueResultsPage() {
     m_uniqueResultView.set_right_margin(6);
     m_uniqueResultView.set_top_margin(4);
     m_uniqueResultView.set_bottom_margin(4);
-    addCssClass(m_uniqueResultView, "sentence-results-view");
+    gui::addCssClass(m_uniqueResultView, "sentence-results-view");
 
     m_uniqueResultsScroll.set_policy(gui::kPolicyAutomatic, gui::kPolicyAutomatic);
     m_uniqueResultsScroll.set_overlay_scrolling(false);
     m_uniqueResultsScroll.set_hexpand(true);
     m_uniqueResultsScroll.set_vexpand(true);
     m_uniqueResultsScroll.set_min_content_height(160);
-    addCssClass(m_uniqueResultsScroll, "sentence-results-scroll");
+    gui::addCssClass(m_uniqueResultsScroll, "sentence-results-scroll");
 #if DUPLI_GTKMM_MAJOR >= 4
     m_uniqueResultsScroll.set_child(m_uniqueResultView);
 #else
@@ -609,8 +670,8 @@ void MainWindow::buildUniqueResultsPage() {
     m_downloadButton.set_halign(gui::kAlignEnd);
     m_downloadButton.set_valign(gui::kAlignCenter);
     m_downloadButton.set_tooltip_text("Save the unique sentences as a text file");
-    addCssClass(m_downloadButton, "small-button");
-    addCssClass(m_downloadButton, "download-button");
+    gui::addCssClass(m_downloadButton, "small-button");
+    gui::addCssClass(m_downloadButton, "download-button");
     m_downloadButton.signal_clicked().connect([this] {
         runSafely("open download sentences dialog", m_logger,
                   [this] { openDownloadDialog(); });
@@ -619,7 +680,7 @@ void MainWindow::buildUniqueResultsPage() {
     m_downloadFeedback.set_xalign(0.0F);
     m_downloadFeedback.set_line_wrap(true);
     m_downloadFeedback.set_max_width_chars(95);
-    addCssClass(m_downloadFeedback, "feedback-label");
+    gui::addCssClass(m_downloadFeedback, "feedback-label");
     gui::setInitiallyHidden(m_downloadFeedback);
 
     appendToBox(titleRow, m_uniqueResultsTitle, true);
@@ -638,14 +699,14 @@ void MainWindow::buildDuplicateSearchPage() {
     const PageInfo& info = AppController::infoFor(Page::DuplicateSearch);
     m_duplicateSearchPage.set_orientation(gui::kOrientationVertical);
     m_duplicateSearchPage.set_spacing(8);
-    addCssClass(m_duplicateSearchPage, "scan-page");
+    gui::addCssClass(m_duplicateSearchPage, "scan-page");
     gui::applyPageMargins(m_duplicateSearchPage);
     m_duplicateSearchPage.set_hexpand(true);
     m_duplicateSearchPage.set_vexpand(true);
 
     m_searchTitle.set_text(std::string(info.title));
     m_searchTitle.set_xalign(0.0F);
-    addCssClass(m_searchTitle, "page-title");
+    gui::addCssClass(m_searchTitle, "page-title");
 
     m_searchDescription.set_text(
         "The search runs in the background. Use Back to change the folders; "
@@ -653,7 +714,7 @@ void MainWindow::buildDuplicateSearchPage() {
     m_searchDescription.set_xalign(0.0F);
     m_searchDescription.set_line_wrap(true);
     m_searchDescription.set_max_width_chars(90);
-    addCssClass(m_searchDescription, "page-description");
+    gui::addCssClass(m_searchDescription, "page-description");
 
     appendToBox(m_duplicateSearchPage, m_searchTitle);
     appendToBox(m_duplicateSearchPage, m_searchDescription);
@@ -682,52 +743,96 @@ void MainWindow::buildImagePage() {
     auto& settingsTitle = gui::makeManaged<Gtk::Label>();
     settingsTitle.set_text("Perceptual hash settings");
     settingsTitle.set_xalign(0.0F);
-    addCssClass(settingsTitle, "settings-section-title");
+    gui::addCssClass(settingsTitle, "settings-section-title");
     appendToBox(controls, settingsTitle);
 
+    auto& algorithmRow = gui::makeManaged<Gtk::Box>();
+    algorithmRow.set_orientation(gui::kOrientationHorizontal);
+    algorithmRow.set_spacing(6);
+    algorithmRow.set_halign(gui::kAlignStart);
     auto& algorithmLabel = gui::makeManaged<Gtk::Label>();
     algorithmLabel.set_text("Perceptual hash algorithm");
     algorithmLabel.set_xalign(0.0F);
-    addCssClass(algorithmLabel, "page-description");
-    appendToBox(controls, algorithmLabel);
-
+    gui::addCssClass(algorithmLabel, "page-description");
     m_imageAlgorithmCombo.remove_all();
     for (const ImageHashAlgorithm algorithm : allImageHashAlgorithms()) {
         m_imageAlgorithmCombo.append(std::string(imageHashAlgorithmName(algorithm)));
     }
     m_imageAlgorithmCombo.set_active(0);
     m_imageAlgorithm = ImageHashAlgorithm::PHash;
-    appendToBox(controls, m_imageAlgorithmCombo);
+    m_imageAlgorithmCombo.set_size_request(210, -1);
+    auto& algorithmHelp = gui::makeManaged<Gtk::Button>();
+    algorithmHelp.set_label("?");
+    algorithmHelp.set_tooltip_text("Show the advantage and disadvantage of each hash algorithm");
+    gui::addCssClass(algorithmHelp, "small-button");
+    algorithmHelp.signal_clicked().connect([this] {
+        runSafely("show hash algorithm help", m_logger,
+                  [this] { openImageAlgorithmHelpDialog(); });
+    });
+    appendToBox(algorithmRow, m_imageAlgorithmCombo);
+    appendToBox(algorithmRow, algorithmHelp);
+    appendToBox(controls, algorithmLabel);
+    appendToBox(controls, algorithmRow);
 
-    auto& ratioRow = gui::makeManaged<Gtk::Box>();
-    ratioRow.set_orientation(gui::kOrientationHorizontal);
-    ratioRow.set_spacing(6);
-    auto& ratioLabel = gui::makeManaged<Gtk::Label>();
-    ratioLabel.set_text("Resize ratio (1.00 = original size)");
-    ratioLabel.set_xalign(0.0F);
-    addCssClass(ratioLabel, "page-description");
-    m_imageRatioSpin.set_range(0.05, 1.0);
-    m_imageRatioSpin.set_increments(0.05, 0.1);
-    m_imageRatioSpin.set_digits(2);
-    m_imageRatioSpin.set_numeric(true);
-    m_imageRatioSpin.set_value(1.0);
-    m_imageResizeRatio = 1.0;
-    addCssClass(m_imageRatioSpin, "image-ratio-spin");
-    appendToBox(ratioRow, ratioLabel, true);
-    appendToBox(ratioRow, m_imageRatioSpin);
-    appendToBox(controls, ratioRow);
+    m_imageTextCheck.set_label("Check for text in image");
+    m_imageTextCheck.set_halign(gui::kAlignStart);
+    m_imageTextCheck.set_active(false);
+    m_imageTextCheck.set_tooltip_text(
+        "Use the OpenCV EAST/DB text detector to read text in images and use it for matching");
+    gui::addCssClass(m_imageTextCheck, "settings-check");
+    appendToBox(controls, m_imageTextCheck);
 
-    auto& ratioHint = gui::makeManaged<Gtk::Label>();
-    ratioHint.set_text("Each image is resized by this ratio before it is hashed.");
-    ratioHint.set_xalign(0.0F);
-    ratioHint.set_line_wrap(true);
-    addCssClass(ratioHint, "page-description");
-    appendToBox(controls, ratioHint);
+    m_imageTestButton.set_label("Test images...");
+    m_imageTestButton.set_tooltip_text(
+        "Choose images and compare them with perceptual hash algorithms");
+    m_imageTestButton.set_halign(gui::kAlignStart);
+    gui::addCssClass(m_imageTestButton, "browse-button");
+    m_imageTestButton.signal_clicked().connect([this] {
+        runSafely("open image perceptual hash test", m_logger,
+                  [this] { openImageTestDialog(); });
+    });
+    appendToBox(controls, m_imageTestButton);
+
+    auto& sizeRow = gui::makeManaged<Gtk::Box>();
+    sizeRow.set_orientation(gui::kOrientationHorizontal);
+    sizeRow.set_spacing(6);
+    auto& sizeLabel = gui::makeManaged<Gtk::Label>();
+    sizeLabel.set_text("Image size for the perceptual hash");
+    sizeLabel.set_xalign(0.0F);
+    gui::addCssClass(sizeLabel, "page-description");
+    m_imageSizeCombo.remove_all();
+    for (const int size : {8, 16, 24, 32, 64, 128, 256}) {
+        m_imageSizeCombo.append(std::to_string(size) + " x " + std::to_string(size));
+    }
+    m_imageSizeCombo.append("Custom...");
+    m_imageSizeCombo.set_active(2);
+    m_imageHashSize = 24;
+    m_imageSizeCombo.set_size_request(160, -1);
+    m_imageCustomSizeSpin.set_range(1.0, 4096.0);
+    m_imageCustomSizeSpin.set_increments(1.0, 8.0);
+    m_imageCustomSizeSpin.set_digits(0);
+    m_imageCustomSizeSpin.set_numeric(true);
+    m_imageCustomSizeSpin.set_value(24.0);
+    m_imageCustomSizeSpin.set_tooltip_text("Custom square size in pixels");
+    gui::setInitiallyHidden(m_imageCustomSizeSpin);
+    appendToBox(sizeRow, sizeLabel);
+    appendToBox(sizeRow, m_imageSizeCombo);
+    appendToBox(sizeRow, m_imageCustomSizeSpin);
+    appendToBox(controls, sizeRow);
+
+    auto& sizeHint = gui::makeManaged<Gtk::Label>();
+    sizeHint.set_text(
+        "Each image is resized in memory to this square size before it is hashed. "
+        "Choose 8, 16, 24, 32, 64, 128, 256 or a custom size.");
+    sizeHint.set_xalign(0.0F);
+    sizeHint.set_line_wrap(true);
+    gui::addCssClass(sizeHint, "page-description");
+    appendToBox(controls, sizeHint);
 
     auto& webpTitle = gui::makeManaged<Gtk::Label>();
     webpTitle.set_text("WebP files");
     webpTitle.set_xalign(0.0F);
-    addCssClass(webpTitle, "settings-section-title");
+    gui::addCssClass(webpTitle, "settings-section-title");
     appendToBox(controls, webpTitle);
 
     m_convertWebpCheck.set_label("Convert WebP files to PNG before the search");
@@ -735,19 +840,21 @@ void MainWindow::buildImagePage() {
     m_convertWebpCheck.set_active(false);
     m_convertWebpCheck.set_tooltip_text(
         "Copies each WebP file to the backup folder, converts it to PNG, then deletes the WebP file.");
-    addCssClass(m_convertWebpCheck, "settings-check");
+    gui::addCssClass(m_convertWebpCheck, "settings-check");
     appendToBox(controls, m_convertWebpCheck);
 
     auto& backupRow = gui::makeManaged<Gtk::Box>();
     backupRow.set_orientation(gui::kOrientationHorizontal);
     backupRow.set_spacing(6);
+    m_webpBackupRow = &backupRow;
+    gui::setInitiallyHidden(backupRow);
     m_webpBackupEntry.set_hexpand(true);
     m_webpBackupEntry.set_placeholder_text("Backup folder for the WebP files");
-    addCssClass(m_webpBackupEntry, "path-entry");
+    gui::addCssClass(m_webpBackupEntry, "path-entry");
     appendToBox(backupRow, m_webpBackupEntry, true);
     m_webpBackupBrowseButton.set_label("Backup folder...");
     m_webpBackupBrowseButton.set_tooltip_text("Choose the folder that keeps the WebP backup copies");
-    addCssClass(m_webpBackupBrowseButton, "browse-button");
+    gui::addCssClass(m_webpBackupBrowseButton, "browse-button");
     appendToBox(backupRow, m_webpBackupBrowseButton);
     appendToBox(controls, backupRow);
 
@@ -756,14 +863,17 @@ void MainWindow::buildImagePage() {
         "The backup folder is outside the searched folders. Undo deletes the PNG files and copies the WebP files back to their original places.");
     webpHint.set_xalign(0.0F);
     webpHint.set_line_wrap(true);
-    addCssClass(webpHint, "page-description");
+    gui::addCssClass(webpHint, "page-description");
+    m_webpBackupHint = &webpHint;
+    gui::setInitiallyHidden(webpHint);
     appendToBox(controls, webpHint);
 
     m_undoWebpButton.set_label("Undo WebP conversion");
     m_undoWebpButton.set_halign(gui::kAlignStart);
     m_undoWebpButton.set_tooltip_text("Delete the converted PNG files and restore the WebP files");
     m_undoWebpButton.set_sensitive(false);
-    addCssClass(m_undoWebpButton, "browse-button");
+    gui::addCssClass(m_undoWebpButton, "browse-button");
+    gui::setInitiallyHidden(m_undoWebpButton);
     appendToBox(controls, m_undoWebpButton);
 
     auto& actionsRow = gui::makeManaged<Gtk::Box>();
@@ -773,28 +883,20 @@ void MainWindow::buildImagePage() {
     m_imageScanButton.set_label("Find perceptual duplicates");
     m_imageScanButton.set_tooltip_text(
         "Search the selected folders for image files and find perceptual matches");
-    addCssClass(m_imageScanButton, "browse-button");
+    gui::addCssClass(m_imageScanButton, "browse-button");
+    gui::addCssClass(m_imageScanButton, "green-button");
     m_imageScanButton.signal_clicked().connect([this] {
         runSafely("find perceptual duplicate images", m_logger,
                   [this] { onImageScanClicked(); });
     });
+    actionsRow.set_halign(gui::kAlignEnd);
     appendToBox(actionsRow, m_imageScanButton);
-
-    m_imageTestButton.set_label("Test images...");
-    m_imageTestButton.set_tooltip_text(
-        "Choose images and compare them with perceptual hash algorithms");
-    addCssClass(m_imageTestButton, "browse-button");
-    m_imageTestButton.signal_clicked().connect([this] {
-        runSafely("open image perceptual hash test", m_logger,
-                  [this] { openImageTestDialog(); });
-    });
-    appendToBox(actionsRow, m_imageTestButton);
     appendToBox(controls, actionsRow);
 
     m_imageFeedback.set_xalign(0.0F);
     m_imageFeedback.set_line_wrap(true);
     m_imageFeedback.set_max_width_chars(95);
-    addCssClass(m_imageFeedback, "feedback-label");
+    gui::addCssClass(m_imageFeedback, "feedback-label");
     gui::setInitiallyHidden(m_imageFeedback);
     appendToBox(controls, m_imageFeedback);
 
@@ -819,7 +921,7 @@ void MainWindow::buildSettingsPage() {
 
     m_settingsTitle.set_text(std::string(info.title));
     m_settingsTitle.set_halign(gui::kAlignStart);
-    addCssClass(m_settingsTitle, "page-title");
+    gui::addCssClass(m_settingsTitle, "page-title");
 
     m_settingsDescription.set_text(
         "Choose the application theme and the options for finding duplicate files. "
@@ -828,7 +930,7 @@ void MainWindow::buildSettingsPage() {
     m_settingsDescription.set_justify(Gtk::JUSTIFY_LEFT);
     m_settingsDescription.set_line_wrap(true);
     m_settingsDescription.set_max_width_chars(80);
-    addCssClass(m_settingsDescription, "page-description");
+    gui::addCssClass(m_settingsDescription, "page-description");
 
     m_updatingThemeControls = true;
     m_darkThemeRadio.set_label("Dark theme");
@@ -859,23 +961,23 @@ void MainWindow::buildSettingsPage() {
 
     m_settingsHint.set_text("The choice is saved and used the next time the program starts.");
     m_settingsHint.set_halign(gui::kAlignStart);
-    addCssClass(m_settingsHint, "page-description");
+    gui::addCssClass(m_settingsHint, "page-description");
 
     // Settings for the duplicate file search.
     m_duplicateSettingsTitle.set_text("Find duplicate files");
     m_duplicateSettingsTitle.set_halign(gui::kAlignStart);
-    addCssClass(m_duplicateSettingsTitle, "settings-section-title");
+    gui::addCssClass(m_duplicateSettingsTitle, "settings-section-title");
 
     m_updatingDuplicateSettingsControls = true;
     m_includeHiddenCheck.set_label("Include hidden files in the search");
     m_includeHiddenCheck.set_active(m_settings.includeHiddenFiles());
     m_includeHiddenCheck.set_halign(gui::kAlignStart);
-    addCssClass(m_includeHiddenCheck, "settings-check");
+    gui::addCssClass(m_includeHiddenCheck, "settings-check");
 
     m_skipSymlinksCheck.set_label("Do not follow symbolic links and network paths");
     m_skipSymlinksCheck.set_active(m_settings.skipSymlinksAndNetworkPaths());
     m_skipSymlinksCheck.set_halign(gui::kAlignStart);
-    addCssClass(m_skipSymlinksCheck, "settings-check");
+    gui::addCssClass(m_skipSymlinksCheck, "settings-check");
     m_updatingDuplicateSettingsControls = false;
 
     m_includeHiddenCheck.signal_toggled().connect([this] {
@@ -908,7 +1010,7 @@ void MainWindow::buildSettingsPage() {
     m_duplicateSettingsHint.set_justify(Gtk::JUSTIFY_LEFT);
     m_duplicateSettingsHint.set_line_wrap(true);
     m_duplicateSettingsHint.set_max_width_chars(80);
-    addCssClass(m_duplicateSettingsHint, "page-description");
+    gui::addCssClass(m_duplicateSettingsHint, "page-description");
 
     appendToBox(m_settingsPage, m_settingsTitle);
     appendToBox(m_settingsPage, m_settingsDescription);
@@ -947,6 +1049,7 @@ void MainWindow::buildPlaceholderPage(Page page, Gtk::Box& pageBox, Gtk::Label& 
 void MainWindow::applyCurrentPage(Page page) {
     const PageInfo& info = AppController::infoFor(page);
     m_stack.set_visible_child(std::string(info.id));
+    m_headerTitle.set_visible(page != Page::Home);
     m_homeButton.set_visible(page != Page::Home);
     m_backButton.set_visible(m_controller.canGoBack());
     updateProceedButton();
@@ -1448,10 +1551,8 @@ void MainWindow::refreshWorkspaceList() {
         m_workspaceRows.size() == m_workspaceList.size()) {
         const bool empty = m_workspaceList.empty();
         m_workspaceScroll.set_visible(!empty);
-        m_workspaceExpander.set_visible(!empty);
-        if (empty) {
-            m_workspaceExpander.set_expanded(false);
-        }
+        m_workspaceEmptyLabel.set_visible(empty);
+        m_workspaceExpander.set_visible(true);
         return;
     }
     m_workspaceListSignature = signature;
@@ -1487,14 +1588,14 @@ void MainWindow::refreshWorkspaceList() {
         nameLabel.set_text(workspace.name);
         nameLabel.set_xalign(0.0F);
         nameLabel.set_ellipsize(gui::kEllipsizeMiddle);
-        addCssClass(nameLabel, "workspace-name");
+        gui::addCssClass(nameLabel, "workspace-name");
 
         auto& metaLabel = gui::makeManaged<Gtk::Label>();
         metaLabel.set_text(workspaceMetaText(workspace));
         metaLabel.set_xalign(0.0F);
         metaLabel.set_line_wrap(true);
         metaLabel.set_max_width_chars(110);
-        addCssClass(metaLabel, "workspace-meta");
+        gui::addCssClass(metaLabel, "workspace-meta");
 
         gui::appendToBox(text, nameLabel);
         gui::appendToBox(text, metaLabel);
@@ -1504,7 +1605,7 @@ void MainWindow::refreshWorkspaceList() {
         auto& exportButton = gui::makeManaged<Gtk::Button>();
         exportButton.set_label("Export");
         exportButton.set_valign(gui::kAlignCenter);
-        addCssClass(exportButton, "small-button");
+        gui::addCssClass(exportButton, "small-button");
         exportButton.signal_clicked().connect([this, idCopy] {
             runSafely("open export workspace dialog", m_logger,
                       [this, idCopy] { openExportWorkspaceDialog(idCopy); });
@@ -1513,7 +1614,7 @@ void MainWindow::refreshWorkspaceList() {
         auto& continueButton = gui::makeManaged<Gtk::Button>();
         continueButton.set_label("Continue");
         continueButton.set_valign(gui::kAlignCenter);
-        addCssClass(continueButton, "small-button");
+        gui::addCssClass(continueButton, "small-button");
         continueButton.signal_clicked().connect([this, idCopy] {
             runSafely("continue workspace", m_logger,
                       [this, idCopy] { continueWorkspace(idCopy); });
@@ -1522,7 +1623,7 @@ void MainWindow::refreshWorkspaceList() {
         auto& renameButton = gui::makeManaged<Gtk::Button>();
         renameButton.set_label("Rename");
         renameButton.set_valign(gui::kAlignCenter);
-        addCssClass(renameButton, "small-button");
+        gui::addCssClass(renameButton, "small-button");
         renameButton.signal_clicked().connect([this, idCopy] {
             runSafely("open rename workspace dialog", m_logger,
                       [this, idCopy] { renameWorkspace(idCopy); });
@@ -1531,8 +1632,8 @@ void MainWindow::refreshWorkspaceList() {
         auto& deleteButton = gui::makeManaged<Gtk::Button>();
         deleteButton.set_label("Delete");
         deleteButton.set_valign(gui::kAlignCenter);
-        addCssClass(deleteButton, "small-button");
-        addCssClass(deleteButton, "danger-button");
+        gui::addCssClass(deleteButton, "small-button");
+        gui::addCssClass(deleteButton, "danger-button");
         deleteButton.signal_clicked().connect([this, idCopy] {
             runSafely("delete workspace", m_logger,
                       [this, idCopy] { deleteWorkspace(idCopy); });
@@ -1550,14 +1651,11 @@ void MainWindow::refreshWorkspaceList() {
     }
 
     gui::showWidgetTree(m_workspaceListBox);
+    gui::showWidgetTree(m_workspaceExpander);
     const bool isEmpty = m_workspaceList.empty();
     m_workspaceScroll.set_visible(!isEmpty);
-    m_workspaceExpander.set_visible(!isEmpty);
-    if (isEmpty) {
-        m_workspaceExpander.set_expanded(false);
-    } else {
-        gui::showWidgetTree(m_workspaceExpander);
-    }
+    m_workspaceEmptyLabel.set_visible(isEmpty);
+    m_workspaceExpander.set_visible(true);
 }
 
 void MainWindow::scheduleWorkspaceRefresh() {
@@ -1948,6 +2046,10 @@ void MainWindow::onProceedClicked() {
         return;
     }
 
+    saveActiveWorkspace();
+    if (m_activeWorkspace && m_activeWorkspace->id.empty()) {
+        static_cast<void>(ensureActiveWorkspace(WorkspaceType::UniqueSentences));
+    }
     m_uniqueSentences = collectUniqueSentences(texts);
     std::ostringstream display;
     for (const std::string& sentence : m_uniqueSentences) {
@@ -2157,33 +2259,17 @@ void MainWindow::updateDedupUi() {
     m_undoDedupButton.set_visible(onResults && m_dedupState.hasHistory());
     m_undoDedupButton.set_sensitive(m_dedupState.hasHistory());
     m_dedupNowButton.set_visible(onResults);
+    // De-duplication messages go to the Report, not to an inline status line.
+    m_dedupStatus.set_text("");
+    m_dedupStatus.set_visible(false);
+}
 
-    if (!onResults) {
-        m_dedupStatus.set_text("");
-        m_dedupStatus.set_visible(false);
-    } else if (m_dedupState.hasHistory() || !m_dedupState.segregationFolder.empty()) {
-        std::ostringstream status;
-        status << "De-duplication is saved in this workspace.";
-        if (!m_dedupState.primaryFolder.empty()) {
-            status << " Primary folder: " << m_dedupState.primaryFolder.string() << ".";
-        }
-        if (!m_dedupState.segregationFolder.empty()) {
-            status << " Segregation folder: " << m_dedupState.segregationFolder.string()
-                   << ".";
-        }
-        status << " Actions: " << m_dedupState.history.size() << ".";
-        if (!m_dedupMessage.empty()) {
-            status << " " << m_dedupMessage;
-        }
-        m_dedupStatus.set_text(status.str());
-        m_dedupStatus.set_visible(true);
-    } else if (!m_dedupMessage.empty()) {
-        m_dedupStatus.set_text(m_dedupMessage);
-        m_dedupStatus.set_visible(true);
-    } else {
-        m_dedupStatus.set_text("");
-        m_dedupStatus.set_visible(false);
+void MainWindow::appendReportEntry(const std::string& entry) {
+    if (entry.empty()) {
+        return;
     }
+    m_reportEntries.push_back(entry);
+    m_logger.info("Report entry: " + entry);
 }
 
 void MainWindow::setDedupDialogFeedback(const std::string& message) {
@@ -2438,7 +2524,7 @@ void MainWindow::openDedupDialog() {
 
     m_dedupUpdating = true;
     m_dedupDialog = makeModalDialog(*this, "De-duplication settings");
-    addCssClass(*m_dedupDialog, "dedup-dialog");
+    gui::addCssClass(*m_dedupDialog, "dedup-dialog");
     m_dedupDialog->set_default_size(620, -1);
     if (Gtk::Button* closeButton = m_dedupDialog->add_button("Close", Gtk::RESPONSE_CLOSE)) {
         styleModalCloseButton(closeButton);
@@ -2447,7 +2533,7 @@ void MainWindow::openDedupDialog() {
         [this](int responseId) { onDedupDialogResponse(responseId); });
 
     Gtk::Box* content = m_dedupDialog->get_content_area();
-    addCssClass(*content, "dedup-dialog-content");
+    gui::addCssClass(*content, "dedup-dialog-content");
     content->set_orientation(gui::kOrientationVertical);
     content->set_spacing(6);
     content->set_margin_start(12);
@@ -2461,7 +2547,7 @@ void MainWindow::openDedupDialog() {
     heading.set_xalign(0.0F);
     heading.set_line_wrap(true);
     heading.set_max_width_chars(80);
-    addCssClass(heading, "dedup-hint");
+    gui::addCssClass(heading, "dedup-hint");
     appendToBox(*content, heading);
 
     // De-duplication type with a help icon button.
@@ -2471,11 +2557,11 @@ void MainWindow::openDedupDialog() {
     auto& modeLabel = gui::makeManaged<Gtk::Label>();
     modeLabel.set_text("De-duplication type");
     modeLabel.set_xalign(0.0F);
-    addCssClass(modeLabel, "settings-section-title");
+    gui::addCssClass(modeLabel, "settings-section-title");
     auto& helpButton = gui::makeManaged<Gtk::Button>();
     helpButton.set_label("?");
     helpButton.set_tooltip_text("Explain how each de-duplication type works");
-    addCssClass(helpButton, "small-button");
+    gui::addCssClass(helpButton, "small-button");
     helpButton.signal_clicked().connect([this] {
         runSafely("show de-duplication help", m_logger, [this] { showDedupHelpDialog(); });
     });
@@ -2511,7 +2597,7 @@ void MainWindow::openDedupDialog() {
     auto& primaryLabel = gui::makeManaged<Gtk::Label>();
     primaryLabel.set_text("Primary folder (keeps the original copies)");
     primaryLabel.set_xalign(0.0F);
-    addCssClass(primaryLabel, "settings-section-title");
+    gui::addCssClass(primaryLabel, "settings-section-title");
     appendToBox(*content, primaryLabel);
 
     auto& primaryCombo = gui::makeManaged<Gtk::ComboBoxText>();
@@ -2532,7 +2618,7 @@ void MainWindow::openDedupDialog() {
     segregationLabel.set_text(
         "Segregation folder (duplicate files or unique files move here)");
     segregationLabel.set_xalign(0.0F);
-    addCssClass(segregationLabel, "settings-section-title");
+    gui::addCssClass(segregationLabel, "settings-section-title");
     appendToBox(*content, segregationLabel);
 
     auto& segregationRow = gui::makeManaged<Gtk::Box>();
@@ -2551,14 +2637,14 @@ void MainWindow::openDedupDialog() {
     m_dedupSegregationEntry = &segregationEntry;
     auto& segregationBrowse = gui::makeManaged<Gtk::Button>();
     segregationBrowse.set_label("Browse...");
-    addCssClass(segregationBrowse, "small-button");
+    gui::addCssClass(segregationBrowse, "small-button");
     segregationBrowse.signal_clicked().connect([this] {
         runSafely("browse for the segregation folder", m_logger,
                   [this] { onDedupBrowseClicked(true); });
     });
     auto& segregationCreate = gui::makeManaged<Gtk::Button>();
     segregationCreate.set_label("Create folder");
-    addCssClass(segregationCreate, "small-button");
+    gui::addCssClass(segregationCreate, "small-button");
     segregationCreate.signal_clicked().connect([this] {
         runSafely("create the segregation folder", m_logger,
                   [this] { onDedupCreateFolderClicked(); });
@@ -2571,7 +2657,7 @@ void MainWindow::openDedupDialog() {
     auto& withinCheck = gui::makeManaged<Gtk::CheckButton>();
     withinCheck.set_label("Perform de-duplication within each selected folder too");
     withinCheck.set_active(m_dedupState.withinEachSelectedFolder);
-    addCssClass(withinCheck, "settings-check");
+    gui::addCssClass(withinCheck, "settings-check");
     appendToBox(*content, withinCheck);
     m_dedupWithinCheck = &withinCheck;
 
@@ -2579,7 +2665,7 @@ void MainWindow::openDedupDialog() {
     feedback.set_xalign(0.0F);
     feedback.set_line_wrap(true);
     feedback.set_max_width_chars(80);
-    addCssClass(feedback, "dedup-feedback");
+    gui::addCssClass(feedback, "dedup-feedback");
     appendToBox(*content, feedback);
     m_dedupDialogFeedback = &feedback;
     gui::setInitiallyHidden(feedback);
@@ -2726,9 +2812,12 @@ void MainWindow::applyDedupRequest(const DedupRequest& request) {
                       visible.end());
     }
 
-    DedupResult result = applyDeduplication(request, visible, m_dedupState);
+    DedupRequest effectiveRequest = request;
+    effectiveRequest.atomicFolderMoves = m_resultsView.selectedAtomicFolderMoves();
+    DedupResult result = applyDeduplication(effectiveRequest, visible, m_dedupState);
     if (!result.ok) {
         m_dedupMessage = result.error;
+        appendReportEntry("De-duplication stopped: " + result.error);
         setDedupDialogFeedback(result.error);
         m_logger.warning("De-duplication not applied: " + result.error);
         updateDedupUi();
@@ -2749,10 +2838,25 @@ void MainWindow::applyDedupRequest(const DedupRequest& request) {
         message << "Moved " << result.movedFiles << " file(s) and " << result.movedFolders
                 << " folder(s) for: " << dedupModeName(request.mode) << ".";
     }
+    if (result.protectedAtomicFiles > 0U) {
+        message << " Kept " << result.protectedAtomicFiles
+                << " duplicate file(s) in protected folders. No file moved out of a "
+                   "protected folder.";
+    }
+    if (m_resultsView.atomicUnitCount() > 0U) {
+        if (effectiveRequest.atomicFolderMoves.empty()) {
+            message << " Protected folders were left in place because no whole-folder move "
+                       "was ticked.";
+        } else {
+            message << " Moved " << effectiveRequest.atomicFolderMoves.size()
+                    << " protected folder(s) as complete units.";
+        }
+    }
     if (!result.failures.empty()) {
         message << " " << result.failures.size() << " item(s) could not be moved. See the log.";
     }
     m_dedupMessage = message.str();
+    appendReportEntry("De-duplication now: " + m_dedupMessage);
     if (m_activeWorkspace && !m_activeWorkspace->id.empty()) {
         saveDedupState(m_workspaces.dedupFile(m_activeWorkspace->id), m_dedupState);
     }
@@ -2838,6 +2942,7 @@ void MainWindow::onUndoDedupClicked() {
         DedupResult result = undoLastDeduplication(m_dedupState);
         if (!result.ok) {
             m_dedupMessage = result.error;
+            appendReportEntry("Undo de-duplication failed: " + result.error);
             m_logger.warning("De-duplication undo failed: " + result.error);
         } else {
             for (const std::string& failure : result.failures) {
@@ -2851,6 +2956,7 @@ void MainWindow::onUndoDedupClicked() {
                         << " item(s) could not move back. See the log.";
             }
             m_dedupMessage = message.str();
+            appendReportEntry("Undo de-duplication: " + m_dedupMessage);
             m_logger.info("De-duplication undo: moved back " +
                           std::to_string(result.movedFiles) + " file(s) and " +
                           std::to_string(result.movedFolders) + " folder(s), failures " +
@@ -2886,7 +2992,9 @@ void MainWindow::clearImageTestDialogPointers() {
     m_imageTestFilesLabel = nullptr;
     m_imageTestFeedback = nullptr;
     m_imageTestResultsView = nullptr;
+    m_imageTestThumbnails = nullptr;
     m_imageTestRatiosEntry = nullptr;
+    m_imageTestTextCheck = nullptr;
     m_imageTestAlgorithmChecks.clear();
 }
 
@@ -2987,7 +3095,49 @@ void MainWindow::showImageFeedback(const std::string& message) {
 }
 
 void MainWindow::updateWebpControls() {
-    m_undoWebpButton.set_sensitive(m_webpState.hasEntries());
+    const bool hasEntries = m_webpState.hasEntries();
+    m_undoWebpButton.set_sensitive(hasEntries);
+    m_undoWebpButton.set_visible(hasEntries);
+    const bool convert = m_convertWebpCheck.get_active();
+    if (m_webpBackupRow != nullptr) {
+        m_webpBackupRow->set_visible(convert);
+    }
+    if (m_webpBackupHint != nullptr) {
+        m_webpBackupHint->set_visible(convert);
+    }
+}
+
+void MainWindow::updateImageSizeControls() {
+    const int index = m_imageSizeCombo.get_active_row_number();
+    const int sizes[] = {8, 16, 24, 32, 64, 128, 256};
+    if (index >= 0 && index < 7) {
+        m_imageHashSize = sizes[index];
+        if (m_imageCustomSizeSpin.get_visible()) {
+            m_imageCustomSizeSpin.set_visible(false);
+        }
+    } else if (index == 7) {
+        if (!m_imageCustomSizeSpin.get_visible()) {
+            m_imageCustomSizeSpin.set_visible(true);
+            gui::showWidgetTree(m_imageCustomSizeSpin);
+        }
+        m_imageHashSize = static_cast<int>(m_imageCustomSizeSpin.get_value() + 0.5);
+    }
+    m_logger.info("Image hash size set to " + std::to_string(m_imageHashSize) + "x" +
+                  std::to_string(m_imageHashSize) + " px");
+}
+
+void MainWindow::updateImageTestCompareButton() {
+    if (m_imageTestCompareButton == nullptr) {
+        return;
+    }
+    bool any = false;
+    for (Gtk::CheckButton* check : m_imageTestAlgorithmChecks) {
+        if (check != nullptr && check->get_active()) {
+            any = true;
+            break;
+        }
+    }
+    m_imageTestCompareButton->set_sensitive(any);
 }
 
 void MainWindow::onImageScanClicked() {
@@ -2995,6 +3145,10 @@ void MainWindow::onImageScanClicked() {
     if (folders.empty()) {
         showImageFeedback("Add at least one image folder before the search.");
         return;
+    }
+    saveActiveWorkspace();
+    if (m_activeWorkspace && m_activeWorkspace->id.empty()) {
+        static_cast<void>(ensureActiveWorkspace(WorkspaceType::ImageDuplicates));
     }
 
     const bool conversionRequested = m_convertWebpCheck.get_active();
@@ -3023,7 +3177,8 @@ void MainWindow::onImageScanClicked() {
         updateWebpControls();
     }
 
-    const ImageScanResult result = scanImageFolders(folders, m_imageAlgorithm, m_imageResizeRatio);
+    const ImageScanResult result = scanImageFolders(folders, m_imageAlgorithm, m_imageHashSize,
+                                                    m_imageTextCheck.get_active());
     for (const std::string& error : result.errors) {
         m_logger.warning("Image scan: " + error);
     }
@@ -3042,6 +3197,10 @@ void MainWindow::onImageScanClicked() {
     message << "Found " << result.imageCount << " image(s). " << result.pairs.size()
             << " perceptual match pair(s). " << result.perceptualOnlyImages
             << " image(s) match by perceptual hash with a different BLAKE3 hash.";
+    if (!result.atomicFolders.empty()) {
+        message << " " << result.atomicFolders.size()
+                << " protected folder(s) are listed in the section below.";
+    }
     showImageFeedback(message.str());
     m_logger.info(message.str());
 }
@@ -3094,14 +3253,14 @@ void MainWindow::openImageTestDialog() {
     m_imageTestDialog->set_transient_for(*this);
     m_imageTestDialog->set_modal(true);
 #endif
-    addCssClass(*m_imageTestDialog, "image-test-dialog");
-    m_imageTestDialog->set_default_size(720, 560);
+    gui::addCssClass(*m_imageTestDialog, "image-test-dialog");
+    m_imageTestDialog->set_default_size(1000, 720);
     styleModalCloseButton(m_imageTestDialog->add_button("Close", Gtk::RESPONSE_CLOSE));
     m_imageTestDialog->signal_response().connect(
         [this](int responseId) { onImageTestDialogResponse(responseId); });
 
     Gtk::Box* content = m_imageTestDialog->get_content_area();
-    addCssClass(*content, "image-test-dialog-content");
+    gui::addCssClass(*content, "image-test-dialog-content");
     content->set_orientation(gui::kOrientationVertical);
     content->set_spacing(6);
     content->set_margin_start(12);
@@ -3116,13 +3275,13 @@ void MainWindow::openImageTestDialog() {
     heading.set_xalign(0.0F);
     heading.set_line_wrap(true);
     heading.set_max_width_chars(88);
-    addCssClass(heading, "dedup-hint");
+    gui::addCssClass(heading, "dedup-hint");
     appendToBox(*content, heading);
 
     auto& imagesTitle = gui::makeManaged<Gtk::Label>();
     imagesTitle.set_text("Images");
     imagesTitle.set_xalign(0.0F);
-    addCssClass(imagesTitle, "settings-section-title");
+    gui::addCssClass(imagesTitle, "settings-section-title");
     appendToBox(*content, imagesTitle);
 
     auto& imagesRow = gui::makeManaged<Gtk::Box>();
@@ -3130,8 +3289,8 @@ void MainWindow::openImageTestDialog() {
     imagesRow.set_spacing(6);
     auto& chooseButton = gui::makeManaged<Gtk::Button>();
     chooseButton.set_label("Choose images...");
-    addCssClass(chooseButton, "small-button");
-    addCssClass(chooseButton, "image-test-choose-button");
+    gui::addCssClass(chooseButton, "small-button");
+    gui::addCssClass(chooseButton, "image-test-choose-button");
     chooseButton.signal_clicked().connect([this] {
         runSafely("open image test file chooser", m_logger,
                   [this] { onImageTestChooseClicked(); });
@@ -3142,52 +3301,89 @@ void MainWindow::openImageTestDialog() {
     filesLabel.set_hexpand(true);
     filesLabel.set_line_wrap(true);
     filesLabel.set_max_width_chars(70);
-    addCssClass(filesLabel, "image-test-files");
+    gui::addCssClass(filesLabel, "image-test-files");
     appendToBox(imagesRow, chooseButton);
     appendToBox(imagesRow, filesLabel, true);
     appendToBox(*content, imagesRow);
     m_imageTestChooseButton = &chooseButton;
     m_imageTestFilesLabel = &filesLabel;
 
+    auto& algorithmsRow = gui::makeManaged<Gtk::Box>();
+    algorithmsRow.set_orientation(gui::kOrientationHorizontal);
+    algorithmsRow.set_spacing(6);
     auto& algorithmsTitle = gui::makeManaged<Gtk::Label>();
     algorithmsTitle.set_text("Perceptual hash algorithms");
     algorithmsTitle.set_xalign(0.0F);
-    addCssClass(algorithmsTitle, "settings-section-title");
-    appendToBox(*content, algorithmsTitle);
-
+    gui::addCssClass(algorithmsTitle, "settings-section-title");
+    auto& algorithmsMenu = gui::makeManaged<Gtk::MenuButton>();
+    algorithmsMenu.set_label("Choose algorithms");
+    auto& algorithmsPopover = gui::makeManaged<Gtk::Popover>();
     auto& algorithmsBox = gui::makeManaged<Gtk::Box>();
     algorithmsBox.set_orientation(gui::kOrientationVertical);
     algorithmsBox.set_spacing(2);
+    algorithmsBox.set_margin_start(8);
+    algorithmsBox.set_margin_end(8);
+    algorithmsBox.set_margin_top(8);
+    algorithmsBox.set_margin_bottom(8);
     for (const ImageHashAlgorithm algorithm : allImageHashAlgorithms()) {
         auto& check = gui::makeManaged<Gtk::CheckButton>();
         check.set_label(std::string(imageHashAlgorithmName(algorithm)));
         check.set_active(algorithm == ImageHashAlgorithm::PHash);
-        addCssClass(check, "settings-check");
-        addCssClass(check, "image-test-algorithm-check");
+        gui::addCssClass(check, "settings-check");
+        gui::addCssClass(check, "image-test-algorithm-check");
+        check.signal_toggled().connect([this] { updateImageTestCompareButton(); });
         appendToBox(algorithmsBox, check);
         m_imageTestAlgorithmChecks.push_back(&check);
     }
-    appendToBox(*content, algorithmsBox);
+#if DUPLI_GTKMM_MAJOR >= 4
+    algorithmsPopover.set_child(algorithmsBox);
+#else
+    algorithmsPopover.add(algorithmsBox);
+#endif
+    algorithmsMenu.set_popover(algorithmsPopover);
+    auto& algorithmHelpButton = gui::makeManaged<Gtk::Button>();
+    algorithmHelpButton.set_label("?");
+    algorithmHelpButton.set_tooltip_text(
+        "Show the advantage and disadvantage of each hash algorithm");
+    gui::addCssClass(algorithmHelpButton, "small-button");
+    algorithmHelpButton.signal_clicked().connect([this] {
+        runSafely("show hash algorithm help", m_logger,
+                  [this] { openImageAlgorithmHelpDialog(); });
+    });
+    appendToBox(algorithmsRow, algorithmsTitle, true);
+    appendToBox(algorithmsRow, algorithmsMenu);
+    appendToBox(algorithmsRow, algorithmHelpButton);
+    appendToBox(*content, algorithmsRow);
+
+    auto& textCheck = gui::makeManaged<Gtk::CheckButton>();
+    textCheck.set_label("Check for text in image");
+    textCheck.set_active(false);
+    textCheck.set_tooltip_text(
+        "Use the OpenCV EAST/DB text detector to read text in images and use it for matching");
+    gui::addCssClass(textCheck, "settings-check");
+    m_imageTestTextCheck = &textCheck;
+    appendToBox(*content, textCheck);
 
     auto& sizesTitle = gui::makeManaged<Gtk::Label>();
-    sizesTitle.set_text("Image sizes (resize ratios separated by commas)");
+    sizesTitle.set_text("Image sizes in pixels (square sizes separated by commas)");
     sizesTitle.set_xalign(0.0F);
-    addCssClass(sizesTitle, "settings-section-title");
+    gui::addCssClass(sizesTitle, "settings-section-title");
     appendToBox(*content, sizesTitle);
 
     auto& ratiosEntry = gui::makeManaged<Gtk::Entry>();
-    ratiosEntry.set_text("1.00, 0.50");
-    ratiosEntry.set_placeholder_text("For example: 1.00, 0.50, 0.25");
-    addCssClass(ratiosEntry, "image-test-ratios-entry");
+    ratiosEntry.set_text("8, 16, 24, 32, 64, 128, 256");
+    ratiosEntry.set_placeholder_text("For example: 8, 16, 24, 32, 64, 128, 256");
+    gui::addCssClass(ratiosEntry, "image-test-ratios-entry");
     appendToBox(*content, ratiosEntry);
     m_imageTestRatiosEntry = &ratiosEntry;
 
     auto& sizesHint = gui::makeManaged<Gtk::Label>();
     sizesHint.set_text(
-        "Each image is resized by each ratio before hashing. Use values from 0.01 to 1.00.");
+        "Each image is resized to each square size before hashing. Use sizes from 1 to 4096 "
+        "pixels, for example 8, 16, 24, 32, 64, 128 or 256.");
     sizesHint.set_xalign(0.0F);
     sizesHint.set_line_wrap(true);
-    addCssClass(sizesHint, "dedup-hint");
+    gui::addCssClass(sizesHint, "dedup-hint");
     appendToBox(*content, sizesHint);
 
     auto& actionRow = gui::makeManaged<Gtk::Box>();
@@ -3195,8 +3391,9 @@ void MainWindow::openImageTestDialog() {
     actionRow.set_spacing(6);
     auto& compareButton = gui::makeManaged<Gtk::Button>();
     compareButton.set_label("Compare images");
-    addCssClass(compareButton, "small-button");
-    addCssClass(compareButton, "image-test-compare-button");
+    gui::addCssClass(compareButton, "small-button");
+    gui::addCssClass(compareButton, "image-test-compare-button");
+    gui::addCssClass(compareButton, "green-button");
     compareButton.signal_clicked().connect([this] {
         runSafely("compare test images", m_logger,
                   [this] { onImageTestCompareClicked(); });
@@ -3206,7 +3403,7 @@ void MainWindow::openImageTestDialog() {
     feedback.set_hexpand(true);
     feedback.set_line_wrap(true);
     feedback.set_max_width_chars(70);
-    addCssClass(feedback, "feedback-label");
+    gui::addCssClass(feedback, "feedback-label");
     appendToBox(actionRow, compareButton);
     appendToBox(actionRow, feedback, true);
     appendToBox(*content, actionRow);
@@ -3216,7 +3413,7 @@ void MainWindow::openImageTestDialog() {
     auto& resultsTitle = gui::makeManaged<Gtk::Label>();
     resultsTitle.set_text("Results");
     resultsTitle.set_xalign(0.0F);
-    addCssClass(resultsTitle, "settings-section-title");
+    gui::addCssClass(resultsTitle, "settings-section-title");
     appendToBox(*content, resultsTitle);
 
     auto& resultsScroll = gui::makeManaged<Gtk::ScrolledWindow>();
@@ -3225,23 +3422,34 @@ void MainWindow::openImageTestDialog() {
     resultsScroll.set_hexpand(true);
     resultsScroll.set_vexpand(true);
     resultsScroll.set_min_content_height(150);
-    addCssClass(resultsScroll, "image-test-results-scroll");
+    gui::addCssClass(resultsScroll, "image-test-results-scroll");
+    auto& resultsArea = gui::makeManaged<Gtk::Box>();
+    resultsArea.set_orientation(gui::kOrientationVertical);
+    resultsArea.set_spacing(4);
+    auto& thumbnails = gui::makeManaged<Gtk::Box>();
+    thumbnails.set_orientation(gui::kOrientationVertical);
+    thumbnails.set_spacing(4);
+    m_imageTestThumbnails = &thumbnails;
+    appendToBox(resultsArea, thumbnails);
     auto& resultsView = gui::makeManaged<Gtk::TextView>();
     resultsView.set_editable(false);
     resultsView.set_cursor_visible(false);
     resultsView.set_wrap_mode(Gtk::WRAP_WORD_CHAR);
-    addCssClass(resultsView, "image-test-results-view");
+    gui::addCssClass(resultsView, "image-test-results-view");
+    appendToBox(resultsArea, resultsView);
 #if DUPLI_GTKMM_MAJOR >= 4
-    resultsScroll.set_child(resultsView);
+    resultsScroll.set_child(resultsArea);
 #else
-    resultsScroll.add(resultsView);
+    resultsScroll.add(resultsArea);
 #endif
     appendToBox(*content, resultsScroll, true);
     m_imageTestResultsView = &resultsView;
 
     gui::setInitiallyHidden(feedback);
     gui::showDialog(*m_imageTestDialog);
+    m_imageTestDialog->fullscreen();
     updateImageTestFilesLabel();
+    updateImageTestCompareButton();
     gui::showWidgetTree(*m_imageTestDialog);
     m_logger.info("Image perceptual hash test dialog opened");
 }
@@ -3348,31 +3556,56 @@ void MainWindow::onImageTestCompareClicked() {
         return;
     }
 
-    std::vector<double> ratios;
-    std::istringstream ratioStream(m_imageTestRatiosEntry->get_text().raw());
+    std::vector<int> sizes;
+    std::istringstream sizeStream(m_imageTestRatiosEntry->get_text().raw());
     std::string token;
-    bool validRatios = true;
-    while (std::getline(ratioStream, token, ',')) {
+    bool validSizes = true;
+    while (std::getline(sizeStream, token, ',')) {
         const std::string clean = trimmedPathText(token);
         if (clean.empty()) {
             continue;
         }
         char* end = nullptr;
-        const double value = std::strtod(clean.c_str(), &end);
-        if (end == clean.c_str() || *end != '\0' || !(value >= 0.01 && value <= 1.0)) {
-            validRatios = false;
+        const long value = std::strtol(clean.c_str(), &end, 10);
+        if (end == clean.c_str() || *end != '\0' || value < 1 || value > 4096) {
+            validSizes = false;
             break;
         }
-        ratios.push_back(value);
+        sizes.push_back(static_cast<int>(value));
     }
-    if (!validRatios || ratios.empty()) {
+    if (!validSizes || sizes.empty()) {
         setImageTestFeedback(
-            "Enter image sizes as resize ratios from 0.01 to 1.00, separated by commas.");
+            "Enter image sizes as square pixel sizes from 1 to 4096, separated by commas.");
         return;
     }
 
-    const ImageComparisonReport report =
-        compareImageFiles(m_imageTestFiles, algorithms, ratios);
+    ImageComparisonReport report = compareImageFiles(m_imageTestFiles, algorithms, sizes);
+
+    const bool checkText = m_imageTestTextCheck != nullptr && m_imageTestTextCheck->get_active();
+    std::vector<ImageTextResult> textResults;
+    if (checkText) {
+        for (const std::filesystem::path& file : m_imageTestFiles) {
+            textResults.push_back(detectImageText(file));
+        }
+        for (ImagePairComparison& pair : report.pairs) {
+            if (pair.first >= textResults.size() || pair.second >= textResults.size()) {
+                continue;
+            }
+            const ImageTextResult& first = textResults[pair.first];
+            const ImageTextResult& second = textResults[pair.second];
+            const auto cleanText = [](std::string text) {
+                std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                return trimmedPathText(text);
+            };
+            if (first.ok && second.ok && first.hasText && second.hasText &&
+                !cleanText(first.text).empty() && cleanText(first.text) == cleanText(second.text)) {
+                pair.match = true;
+            }
+        }
+    }
+
     std::size_t matches = 0U;
     for (const ImagePairComparison& pair : report.pairs) {
         if (pair.match) {
@@ -3381,36 +3614,300 @@ void MainWindow::onImageTestCompareClicked() {
     }
     std::ostringstream summary;
     summary << "Compared " << report.imageCount << " image(s) with " << algorithms.size()
-            << " algorithm(s) and " << ratios.size() << " size(s): " << report.pairs.size()
+            << " algorithm(s) and " << sizes.size() << " size(s): " << report.pairs.size()
             << " pair(s), " << matches << " match(es).";
 
-    std::ostringstream output;
-    output << std::fixed << std::setprecision(2);
-    output << summary.str() << '\n';
-    for (const std::string& error : report.errors) {
-        output << "Error: " << error << '\n';
-    }
-    for (const ImagePairComparison& pair : report.pairs) {
-        output << imageHashAlgorithmName(pair.algorithm) << " | size " << pair.resizeRatio
-               << " | " << m_imageTestFiles[pair.first].filename().string() << " vs "
-               << m_imageTestFiles[pair.second].filename().string() << " | "
-               << (pair.match ? "MATCH" : "no match") << " (similarity " << pair.similarity
-               << ")\n";
-    }
     if (m_imageTestResultsView != nullptr) {
-        m_imageTestResultsView->get_buffer()->set_text(output.str());
+        const auto buffer = m_imageTestResultsView->get_buffer();
+        buffer->set_text("");
+        const std::string escape = "<span foreground=\"#2e7d32\" font_weight=\"bold\">Matched</span>";
+        buffer->insert_markup(buffer->end(), Glib::Markup::escape_text(summary.str() + "\n"));
+        for (const std::string& error : report.errors) {
+            buffer->insert_markup(buffer->end(),
+                                  Glib::Markup::escape_text("Error: " + error + "\n"));
+        }
+        if (checkText) {
+            for (std::size_t index = 0U; index < textResults.size() &&
+                                       index < m_imageTestFiles.size();
+                 ++index) {
+                const ImageTextResult& text = textResults[index];
+                std::string line = "Text in " + m_imageTestFiles[index].filename().string() +
+                                   ": ";
+                if (!text.ok) {
+                    line += "not checked (" + text.error + ")";
+                } else if (!text.hasText) {
+                    line += "no text found";
+                } else {
+                    line += text.text.empty() ? "text regions found" : text.text;
+                }
+                buffer->insert_markup(buffer->end(),
+                                      Glib::Markup::escape_text(line + "\n"));
+            }
+        }
+        for (const ImagePairComparison& pair : report.pairs) {
+            std::string prefix = std::string(imageHashAlgorithmName(pair.algorithm)) +
+                                 " | size " + std::to_string(pair.hashSize) + "x" +
+                                 std::to_string(pair.hashSize) + " | " +
+                                 m_imageTestFiles[pair.first].filename().string() + " vs " +
+                                 m_imageTestFiles[pair.second].filename().string() + " | ";
+            buffer->insert_markup(buffer->end(), Glib::Markup::escape_text(prefix));
+            if (pair.match) {
+                buffer->insert_markup(buffer->end(), escape);
+            } else {
+                buffer->insert_markup(buffer->end(), "no match");
+            }
+            std::ostringstream tail;
+            tail << " (similarity " << std::fixed << std::setprecision(2) << pair.similarity
+                 << ")\n";
+            buffer->insert_markup(buffer->end(), Glib::Markup::escape_text(tail.str()));
+        }
     }
+
+    // Thumbnails of every selected image at every selected square size.
+    if (m_imageTestThumbnails != nullptr) {
+        for (Gtk::Widget* child : m_imageTestThumbnails->get_children()) {
+            m_imageTestThumbnails->remove(*child);
+        }
+        for (const std::filesystem::path& file : m_imageTestFiles) {
+            cv::Mat image = cv::imread(file.string(), cv::IMREAD_COLOR);
+            if (image.empty()) {
+                continue;
+            }
+            auto& row = gui::makeManaged<Gtk::Box>();
+            row.set_orientation(gui::kOrientationHorizontal);
+            row.set_spacing(6);
+            auto& name = gui::makeManaged<Gtk::Label>();
+            name.set_text(file.filename().string());
+            gui::addCssClass(name, "image-test-files");
+            gui::appendToBox(row, name);
+            for (const int size : sizes) {
+                cv::Mat resized;
+                cv::resize(image, resized, cv::Size(size, size), 0.0, 0.0, cv::INTER_AREA);
+                cv::Mat rgb;
+                cv::cvtColor(resized, rgb, cv::COLOR_BGR2RGB);
+                auto pixbuf = Gdk::Pixbuf::create_from_data(
+                    rgb.data, Gdk::COLORSPACE_RGB, false, 8, rgb.cols, rgb.rows,
+                    static_cast<int>(rgb.step));
+                if (!pixbuf) {
+                    continue;
+                }
+                auto& cell = gui::makeManaged<Gtk::Box>();
+                cell.set_orientation(gui::kOrientationVertical);
+                auto& caption = gui::makeManaged<Gtk::Label>();
+                caption.set_text(std::to_string(size) + "x" + std::to_string(size));
+                gui::addCssClass(caption, "image-test-files");
+#if DUPLI_GTKMM_MAJOR >= 4
+                auto& picture = gui::makeManaged<Gtk::Picture>();
+                picture.set_pixbuf(pixbuf->copy());
+#else
+                auto& picture = gui::makeManaged<Gtk::Image>();
+                picture.set(pixbuf->copy());
+#endif
+                gui::appendToBox(cell, picture);
+                gui::appendToBox(cell, caption);
+                gui::appendToBox(row, cell);
+            }
+            gui::appendToBox(*m_imageTestThumbnails, row);
+        }
+        gui::showWidgetTree(*m_imageTestThumbnails);
+    }
+
     setImageTestFeedback(summary.str());
     m_logger.info("Image perceptual hash test: " + summary.str());
 }
 
+
+void MainWindow::maybeShowContinuePrompt() {
+    if (m_continueDialog || !m_showStartupPrompt) {
+        return;
+    }
+    const std::vector<Workspace> workspaces = m_workspaces.list();
+    if (workspaces.empty() || workspaces.front().id.empty()) {
+        return;
+    }
+    m_continueWorkspaceId = workspaces.front().id;
+    const std::string name = workspaces.front().name;
+    m_continueDialog = makeModalDialog(*this, "Continue last workspace");
+    m_continueDialog->set_default_size(440, -1);
+    if (Gtk::Button* noButton = m_continueDialog->add_button("No", Gtk::RESPONSE_NO)) {
+        styleModalCloseButton(noButton);
+    }
+    m_continueDialog->add_button("Continue", Gtk::RESPONSE_YES);
+    m_continueDialog->set_default_response(Gtk::RESPONSE_YES);
+    m_continueDialog->signal_response().connect(
+        [this](int responseId) { onContinueDialogResponse(responseId); });
+    auto& label = gui::makeManaged<Gtk::Label>();
+    label.set_text("The last saved workspace is \"" + name +
+                   "\". Do you want to continue it?");
+    label.set_line_wrap(true);
+    label.set_max_width_chars(52);
+    label.set_xalign(0.0F);
+    label.set_margin_start(12);
+    label.set_margin_end(12);
+    label.set_margin_top(12);
+    label.set_margin_bottom(12);
+    m_continueDialog->get_content_area()->pack_start(label, true, true, 0U);
+    gui::showDialog(*m_continueDialog);
+    gui::showWidgetTree(*m_continueDialog);
+}
+
+void MainWindow::onContinueDialogResponse(int responseId) {
+    if (!m_continueDialog) {
+        return;
+    }
+    gui::hideWindow(*m_continueDialog);
+    const std::string id = m_continueWorkspaceId;
+    m_continueDialog.reset();
+    if (responseId == Gtk::RESPONSE_YES && !id.empty()) {
+        runSafely("continue last workspace", m_logger, [this, id] { continueWorkspace(id); });
+    } else {
+        m_logger.info("Continue last workspace declined");
+    }
+}
+
+void MainWindow::openHelpDialog() {
+    if (m_helpDialog) {
+        gui::hideWindow(*m_helpDialog);
+        m_helpDialog.reset();
+    }
+    m_helpDialog = makeModalDialog(*this, "Help");
+    m_helpDialog->set_default_size(720, 560);
+    if (Gtk::Button* closeButton = m_helpDialog->add_button("Close", Gtk::RESPONSE_CLOSE)) {
+        styleModalCloseButton(closeButton);
+    }
+    m_helpDialog->signal_response().connect([this](int) {
+        if (m_helpDialog) {
+            gui::hideWindow(*m_helpDialog);
+        }
+    });
+    Gtk::Box* content = m_helpDialog->get_content_area();
+    content->set_orientation(gui::kOrientationVertical);
+    content->set_spacing(6);
+    content->set_margin_start(12);
+    content->set_margin_end(12);
+    content->set_margin_top(12);
+    content->set_margin_bottom(8);
+
+    auto& scroll = gui::makeManaged<Gtk::ScrolledWindow>();
+    scroll.set_policy(gui::kPolicyAutomatic, gui::kPolicyAutomatic);
+    scroll.set_overlay_scrolling(false);
+    scroll.set_hexpand(true);
+    scroll.set_vexpand(true);
+    auto& text = gui::makeManaged<Gtk::Label>();
+    text.set_text(
+        "Duplicate File Finder helps you find and handle duplicate files and images and "
+        "unique sentences.\n\n"
+        "Past Workspaces\n"
+        "Every time you add folders or text, or run a search, the workspace is saved. "
+        "Past Workspaces lists them. Continue opens a saved workspace, Rename changes its "
+        "name, Delete removes it, Export saves it to a file and Import workspace... adds a "
+        "workspace from a file. When the program starts, it shows the last saved workspace "
+        "and asks if you want to continue it.\n\n"
+        "Find duplicate files\n"
+        "Choose one or more folders and click Start search. The search uses BLAKE3 hashes "
+        "and runs in the background. The search screen shows progress, the time estimate "
+        "and Pause, Resume and Stop buttons. The settings page controls hidden files and "
+        "symbolic links.\n\n"
+        "Duplicate search results\n"
+        "Each tab is one searched folder. Each row is a folder with duplicates, with a "
+        "checkbox, a folder icon, duplicate and unique counts and a View button. Clear a "
+        "checkbox to keep that folder out of de-duplication. View opens the folder in your "
+        "file manager. Double-click a folder icon to preview its files and their copies in "
+        "a fullscreen modal. Report shows the search report and the de-duplication actions. "
+        "De-duplication settings, De-duplicate now and Undo de-duplication are in the same "
+        "row as the title.\n\n"
+        "Find unique sentences\n"
+        "Drop or browse text files, or paste text into text fields. Proceed appears when "
+        "there is a text file or pasted text. The results show the unique sentences in "
+        "order and Download sentences as file... saves them as a text file.\n\n"
+        "Image perceptual duplicate finding\n"
+        "Choose folders, an image hash algorithm and a square hash size (8, 16, 24, 32, "
+        "64, 128, 256 or a custom size). Find perceptual duplicates is at the right. You can "
+        "also convert WebP files to PNG with a backup folder and undo that conversion. "
+        "Check for text in image uses the OpenCV EAST/DB text detector and reads text from "
+        "images. Results use the same tab and row layout as duplicate results; folders with "
+        "images that contain text have a yellowish orange folder icon.\n\n"
+        "Test images\n"
+        "The Test image perceptual hash modal compares images with selected algorithms and "
+        "sizes. Matched pairs are shown in green. It can also check images for text.\n\n"
+        "Settings and Help\n"
+        "Use the gear icon at the top right for settings and the help icon next to it for "
+        "this text.");
+    text.set_xalign(0.0F);
+    text.set_line_wrap(true);
+    text.set_max_width_chars(84);
+    gui::addCssClass(text, "dedup-hint");
+#if DUPLI_GTKMM_MAJOR >= 4
+    scroll.set_child(text);
+#else
+    scroll.add(text);
+#endif
+    gui::appendToBox(*content, scroll, true);
+    gui::showDialog(*m_helpDialog);
+    gui::showWidgetTree(*m_helpDialog);
+    m_logger.info("Help dialog opened");
+}
+
+void MainWindow::openImageAlgorithmHelpDialog() {
+    if (m_helpDialog) {
+        gui::hideWindow(*m_helpDialog);
+        m_helpDialog.reset();
+    }
+    m_helpDialog = makeModalDialog(*this, "Perceptual hash algorithm help");
+    m_helpDialog->set_default_size(640, 460);
+    if (Gtk::Button* closeButton = m_helpDialog->add_button("Close", Gtk::RESPONSE_CLOSE)) {
+        styleModalCloseButton(closeButton);
+    }
+    m_helpDialog->signal_response().connect([this](int) {
+        if (m_helpDialog) {
+            gui::hideWindow(*m_helpDialog);
+        }
+    });
+    Gtk::Box* content = m_helpDialog->get_content_area();
+    content->set_orientation(gui::kOrientationVertical);
+    content->set_spacing(6);
+    content->set_margin_start(12);
+    content->set_margin_end(12);
+    content->set_margin_top(12);
+    content->set_margin_bottom(8);
+    auto& scroll = gui::makeManaged<Gtk::ScrolledWindow>();
+    scroll.set_policy(gui::kPolicyAutomatic, gui::kPolicyAutomatic);
+    scroll.set_hexpand(true);
+    scroll.set_vexpand(true);
+    auto& text = gui::makeManaged<Gtk::Label>();
+    text.set_text(
+        "PHash\nAdvantage: accurate for most images and tolerant to scale and small edits. "
+        "Disadvantage: slower than AverageHash and can miss very small details.\n\n"
+        "AverageHash\nAdvantage: very fast and simple. Disadvantage: sensitive to brightness, "
+        "contrast and small changes.\n\n"
+        "BlockMeanHash\nAdvantage: uses block brightness and keeps more detail than AverageHash. "
+        "Disadvantage: less tolerant to rotation and cropping.\n\n"
+        "MarrHildrethHash\nAdvantage: uses edges and works well for shapes. Disadvantage: "
+        "sensitive to noise and blur.\n\n"
+        "RadialVarianceHash\nAdvantage: good for rotations and colour changes. Disadvantage: "
+        "can give false matches for images with simple radial patterns.\n\n"
+        "ColorMomentHash\nAdvantage: uses colour distribution and works for recoloured copies. "
+        "Disadvantage: ignores shape, so different images with the same colours can match.");
+    text.set_xalign(0.0F);
+    text.set_line_wrap(true);
+    text.set_max_width_chars(80);
+    gui::addCssClass(text, "dedup-hint");
+#if DUPLI_GTKMM_MAJOR >= 4
+    scroll.set_child(text);
+#else
+    scroll.add(text);
+#endif
+    gui::appendToBox(*content, scroll, true);
+    gui::showDialog(*m_helpDialog);
+    gui::showWidgetTree(*m_helpDialog);
+}
 
 void MainWindow::onSearchReportClicked() {
     if (m_reportDialog) {
         gui::hideWindow(*m_reportDialog);
         m_reportDialog.reset();
     }
-    m_reportDialog = makeModalDialog(*this, "Search report");
+    m_reportDialog = makeModalDialog(*this, "Report");
     m_reportDialog->set_default_size(640, 420);
     if (Gtk::Button* closeButton = m_reportDialog->add_button("Close", Gtk::RESPONSE_CLOSE)) {
         styleModalCloseButton(closeButton);
@@ -3429,9 +3926,8 @@ void MainWindow::onSearchReportClicked() {
     content->set_margin_bottom(8);
 
     auto& summary = gui::makeManaged<Gtk::Label>();
-    summary.set_text(m_scanReportText.empty() ? "No search has run in this workspace yet."
-                                              : m_scanReportText.substr(
-                                                    0U, m_scanReportText.find('\n')));
+        summary.set_text(m_scanReportText.empty() ? "No report entries yet."
+                                              : m_scanReportText.substr(0U, m_scanReportText.find('\n')));
     summary.set_xalign(0.0F);
     summary.set_line_wrap(true);
     summary.set_max_width_chars(80);
@@ -3477,6 +3973,15 @@ void MainWindow::onSearchReportClicked() {
             gui::appendToBox(list, row);
         }
     }
+    for (const std::string& entry : m_reportEntries) {
+        auto& row = gui::makeManaged<Gtk::Label>();
+        row.set_text(entry);
+        row.set_xalign(0.0F);
+        row.set_line_wrap(true);
+        row.set_max_width_chars(86);
+        gui::addCssClass(row, "report-entry");
+        gui::appendToBox(list, row);
+    }
 #if DUPLI_GTKMM_MAJOR >= 4
     scroll.set_child(list);
 #else
@@ -3485,7 +3990,7 @@ void MainWindow::onSearchReportClicked() {
     gui::appendToBox(*content, scroll, true);
     gui::showDialog(*m_reportDialog);
     gui::showWidgetTree(*m_reportDialog);
-    m_logger.info("Search report dialog opened");
+    m_logger.info("Report dialog opened");
 }
 
 void MainWindow::openExportWorkspaceDialog(const std::string& id) {

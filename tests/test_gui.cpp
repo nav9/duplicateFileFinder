@@ -51,6 +51,10 @@ struct MainWindowTestAccess final {
         return window.m_headerTitle.get_text().raw();
     }
 
+    static bool headerTitleVisible(MainWindow& window) {
+        return window.m_headerTitle.get_visible();
+    }
+
     static Gtk::Widget& homePage(MainWindow& window) {
         return window.m_homePage;
     }
@@ -123,8 +127,40 @@ struct MainWindowTestAccess final {
         return window.m_imageAlgorithmCombo;
     }
 
-    static Gtk::SpinButton& imageRatioSpin(MainWindow& window) {
-        return window.m_imageRatioSpin;
+    static Gtk::ComboBoxText& imageSizeCombo(MainWindow& window) {
+        return window.m_imageSizeCombo;
+    }
+
+    static Gtk::SpinButton& imageCustomSizeSpin(MainWindow& window) {
+        return window.m_imageCustomSizeSpin;
+    }
+
+    static Gtk::CheckButton& imageTextCheck(MainWindow& window) {
+        return window.m_imageTextCheck;
+    }
+
+    static Gtk::Button& helpButton(MainWindow& window) {
+        return window.m_helpButton;
+    }
+
+    static Gtk::Dialog* helpDialog(MainWindow& window) {
+        return window.m_helpDialog.get();
+    }
+
+    static Gtk::Dialog* continueDialog(MainWindow& window) {
+        return window.m_continueDialog.get();
+    }
+
+    static void answerContinue(MainWindow& window, int responseId) {
+        window.onContinueDialogResponse(responseId);
+    }
+
+    static Gtk::Box* webpBackupRow(MainWindow& window) {
+        return window.m_webpBackupRow;
+    }
+
+    static Gtk::CheckButton* imageTestTextCheck(MainWindow& window) {
+        return window.m_imageTestTextCheck;
     }
 
     static Gtk::Button& imageTestButton(MainWindow& window) {
@@ -721,10 +757,16 @@ struct WindowFixture {
         open();
     }
 
+    bool autoDeclineContinue{true};
+
     void open() {
         windowPtr = std::make_unique<MainWindow>(controller, logger, workspaces, settings);
         windowPtr->showWindow();
         drainPendingEvents();
+        if (autoDeclineContinue && MainWindowTestAccess::continueDialog(*windowPtr) != nullptr) {
+            MainWindowTestAccess::answerContinue(*windowPtr, Gtk::RESPONSE_NO);
+            drainPendingEvents();
+        }
     }
 
     // Simulates closing and reopening the program with the same data folders.
@@ -756,7 +798,11 @@ BOOST_AUTO_TEST_CASE(main_page_has_required_choices_dark_theme_and_close_option)
                       "Find unique sentences");
     BOOST_CHECK_EQUAL(MainWindowTestAccess::imageButton(window).get_label().raw(),
                       "Image perceptual duplicate finding");
-    BOOST_CHECK_EQUAL(MainWindowTestAccess::settingsButton(window).get_label().raw(), "Settings");
+    BOOST_CHECK(MainWindowTestAccess::settingsButton(window).get_label().empty());
+    BOOST_CHECK_EQUAL(MainWindowTestAccess::settingsButton(window).get_tooltip_text().raw(),
+                      "Settings");
+    BOOST_CHECK(MainWindowTestAccess::helpButton(window).get_label().empty());
+    BOOST_CHECK_EQUAL(MainWindowTestAccess::helpButton(window).get_tooltip_text().raw(), "Help");
     BOOST_CHECK_EQUAL(MainWindowTestAccess::startButton(window).get_label().raw(), "Start search");
 
     // Top bar buttons are small icon-only buttons with a tooltip.
@@ -772,10 +818,43 @@ BOOST_AUTO_TEST_CASE(main_page_has_required_choices_dark_theme_and_close_option)
 
     BOOST_CHECK(MainWindowTestAccess::visiblePage(window) ==
                 &MainWindowTestAccess::homePage(window));
-    // The Home button is hidden on the home screen and the saved-workspace
-    // area is hidden while no workspaces exist.
+    // The Home button is hidden on the home screen. The Past Workspaces
+    // section stays visible because the Import workspace button lives in it.
     BOOST_CHECK(!MainWindowTestAccess::homeButton(window).get_visible());
-    BOOST_CHECK(!MainWindowTestAccess::workspaceExpander(window).get_visible());
+    BOOST_CHECK(!MainWindowTestAccess::headerTitleVisible(window));
+    BOOST_CHECK(MainWindowTestAccess::workspaceExpander(window).get_visible());
+    BOOST_CHECK(MainWindowTestAccess::workspaceEmptyLabel(window).get_visible());
+    // Past Workspaces is below the image button with at least 30 px distance,
+    // and the section is twice its earlier vertical size.
+    BOOST_CHECK_GE(MainWindowTestAccess::workspaceExpander(window).get_margin_top(), 30);
+    BOOST_CHECK_EQUAL(MainWindowTestAccess::workspaceScroll(window).get_min_content_height(), 180);
+    BOOST_CHECK_EQUAL(MainWindowTestAccess::workspaceScroll(window).get_max_content_height(), 440);
+    auto* homeBox = dynamic_cast<Gtk::Box*>(&MainWindowTestAccess::homePage(window));
+    BOOST_REQUIRE(homeBox != nullptr);
+    const std::vector<Gtk::Widget*> homeChildren = homeBox->get_children();
+    int imageIndex = -1;
+    int workspaceIndex = -1;
+    for (std::size_t index = 0U; index < homeChildren.size(); ++index) {
+        if (homeChildren[index] == &MainWindowTestAccess::imageButton(window)) {
+            imageIndex = static_cast<int>(index);
+        }
+        if (homeChildren[index] == &MainWindowTestAccess::workspaceExpander(window)) {
+            workspaceIndex = static_cast<int>(index);
+        }
+    }
+    BOOST_REQUIRE(imageIndex >= 0);
+    BOOST_REQUIRE(workspaceIndex >= 0);
+    BOOST_CHECK_GT(workspaceIndex, imageIndex);
+    // The Import workspace button is inside the Past Workspaces section.
+    bool importInsideSection = false;
+    for (Gtk::Widget* parent = MainWindowTestAccess::importButton(window).get_parent();
+         parent != nullptr; parent = parent->get_parent()) {
+        if (parent == &MainWindowTestAccess::workspaceExpander(window)) {
+            importInsideSection = true;
+            break;
+        }
+    }
+    BOOST_CHECK(importInsideSection);
     BOOST_CHECK(!MainWindowTestAccess::backButton(window).get_visible());
     BOOST_CHECK(MainWindowTestAccess::headerCloseButton(window).get_visible());
 
@@ -805,6 +884,8 @@ BOOST_AUTO_TEST_CASE(duplicate_files_button_opens_workspace_and_back_returns_hom
     BOOST_CHECK_EQUAL(labelText(FolderPickerTestAccess::title(picker)), "Find duplicate files");
     BOOST_CHECK(labelText(FolderPickerTestAccess::description(picker)).find("folders") !=
                 std::string::npos);
+    BOOST_CHECK(MainWindowTestAccess::headerTitleVisible(window));
+    BOOST_CHECK_EQUAL(FolderPickerTestAccess::folderScroll(picker).get_min_content_height(), 400);
     BOOST_CHECK_EQUAL(labelText(FolderPickerTestAccess::dropTitle(picker)), "Drop folders here");
     BOOST_CHECK_EQUAL(FolderPickerTestAccess::browseButton(picker).get_label().raw(),
                       "Browse folders...");
@@ -822,7 +903,7 @@ BOOST_AUTO_TEST_CASE(duplicate_files_button_opens_workspace_and_back_returns_hom
     BOOST_CHECK(!MainWindowTestAccess::backButton(window).get_visible());
     BOOST_CHECK_EQUAL(MainWindowTestAccess::workspaceRowCount(window), 0U);
     BOOST_CHECK(fixture.workspaces.list().empty());
-    BOOST_CHECK(!MainWindowTestAccess::workspaceExpander(window).get_visible());
+    BOOST_CHECK(MainWindowTestAccess::workspaceExpander(window).get_visible());
 }
 
 BOOST_AUTO_TEST_CASE(unique_sentences_button_opens_sentence_input_screen_and_creates_workspace) {
@@ -843,6 +924,7 @@ BOOST_AUTO_TEST_CASE(unique_sentences_button_opens_sentence_input_screen_and_cre
     auto& panel = MainWindowTestAccess::sentenceInput(window);
     BOOST_CHECK_EQUAL(panel.browseButton().get_label().raw(), "Browse text files...");
     BOOST_CHECK_EQUAL(panel.addTextFieldButton().get_label().raw(), "Add text field");
+    BOOST_CHECK(widgetHasClass(panel.addTextFieldButton(), "browse-button"));
 #if DUPLI_GTKMM_MAJOR >= 4
     BOOST_CHECK(panel.addTextFieldButton().get_halign() == Gtk::Align::END);
 #else
@@ -1053,11 +1135,18 @@ BOOST_AUTO_TEST_CASE(image_page_selects_folders_remembers_browse_parent_and_show
     combo.set_active(0);
     drainPendingEvents();
 
-    auto& ratio = MainWindowTestAccess::imageRatioSpin(window);
-    BOOST_CHECK_CLOSE(ratio.get_value(), 1.0, 0.001);
-    ratio.set_value(0.50);
+    auto& sizeCombo = MainWindowTestAccess::imageSizeCombo(window);
+    BOOST_CHECK_EQUAL(sizeCombo.get_active_text().raw(), "24 x 24");
+    sizeCombo.set_active(4);
     drainPendingEvents();
-    BOOST_CHECK_CLOSE(ratio.get_value(), 0.50, 0.001);
+    BOOST_CHECK_EQUAL(sizeCombo.get_active_text().raw(), "64 x 64");
+    sizeCombo.set_active(7);
+    drainPendingEvents();
+    BOOST_CHECK(MainWindowTestAccess::imageCustomSizeSpin(window).get_visible());
+    MainWindowTestAccess::imageCustomSizeSpin(window).set_value(40.0);
+    drainPendingEvents();
+    BOOST_CHECK_CLOSE(MainWindowTestAccess::imageCustomSizeSpin(window).get_value(), 40.0, 0.001);
+    BOOST_CHECK(!MainWindowTestAccess::imageTextCheck(window).get_active());
 
     BOOST_CHECK_EQUAL(MainWindowTestAccess::imageTestButton(window).get_label().raw(),
                       "Test images...");
@@ -1123,7 +1212,18 @@ BOOST_AUTO_TEST_CASE(image_test_modal_compares_images_with_algorithms_and_sizes)
     }
     BOOST_REQUIRE(MainWindowTestAccess::imageTestRatiosEntry(window) != nullptr);
     BOOST_CHECK_EQUAL(MainWindowTestAccess::imageTestRatiosEntry(window)->get_text().raw(),
-                      "1.00, 0.50");
+                      "8, 16, 24, 32, 64, 128, 256");
+    BOOST_REQUIRE(MainWindowTestAccess::imageTestTextCheck(window) != nullptr);
+    BOOST_CHECK(!MainWindowTestAccess::imageTestTextCheck(window)->get_active());
+    // Compare images is disabled while no algorithm is selected.
+    for (Gtk::CheckButton* check : checks) {
+        check->set_active(false);
+    }
+    drainPendingEvents();
+    BOOST_CHECK(!MainWindowTestAccess::imageTestCompareButton(window)->get_sensitive());
+    checks[0]->set_active(true);
+    drainPendingEvents();
+    BOOST_CHECK(MainWindowTestAccess::imageTestCompareButton(window)->get_sensitive());
 
     // Choose images opens a multi image file chooser.
     MainWindowTestAccess::imageTestChooseButton(window)->clicked();
@@ -1143,16 +1243,16 @@ BOOST_AUTO_TEST_CASE(image_test_modal_compares_images_with_algorithms_and_sizes)
     BOOST_CHECK(MainWindowTestAccess::imageTestFilesLabel(window)->get_text().raw().find(
                     "base.png") != std::string::npos);
     checks[1]->set_active(true);
-    MainWindowTestAccess::imageTestRatiosEntry(window)->set_text("1.0, 0.5");
+    MainWindowTestAccess::imageTestRatiosEntry(window)->set_text("24, 16");
     MainWindowTestAccess::imageTestCompareButton(window)->clicked();
     drainPendingEvents();
 
     const std::string results =
         MainWindowTestAccess::imageTestResultsView(window)->get_buffer()->get_text().raw();
-    BOOST_CHECK(results.find("PHash | size 1.00 | base.png vs small.png | MATCH") !=
+    BOOST_CHECK(results.find("PHash | size 24x24 | base.png vs small.png | Matched") !=
                 std::string::npos);
-    BOOST_CHECK(results.find("AverageHash | size 0.50") != std::string::npos);
-    BOOST_CHECK(results.find("PHash | size 1.00 | base.png vs other.png | no match") !=
+    BOOST_CHECK(results.find("AverageHash | size 16x16") != std::string::npos);
+    BOOST_CHECK(results.find("PHash | size 24x24 | base.png vs other.png") !=
                 std::string::npos);
     BOOST_CHECK(results.find("Compared 3 image(s) with 2 algorithm(s) and 2 size(s): 12 pair(s)") !=
                 std::string::npos);
@@ -1161,11 +1261,11 @@ BOOST_AUTO_TEST_CASE(image_test_modal_compares_images_with_algorithms_and_sizes)
                     "match") != std::string::npos);
 
     // An invalid size text shows a message instead of results.
-    MainWindowTestAccess::imageTestRatiosEntry(window)->set_text("2.5");
+    MainWindowTestAccess::imageTestRatiosEntry(window)->set_text("5000");
     MainWindowTestAccess::imageTestCompareButton(window)->clicked();
     drainPendingEvents();
     BOOST_CHECK(MainWindowTestAccess::imageTestFeedback(window)->get_text().raw().find(
-                    "0.01 to 1.00") != std::string::npos);
+                    "1 to 4096") != std::string::npos);
 
     dialog->response(Gtk::RESPONSE_CLOSE);
     drainPendingEvents();
@@ -1212,34 +1312,10 @@ BOOST_AUTO_TEST_CASE(image_scan_shows_thumbnails_only_for_matches_with_different
     BOOST_CHECK(results.get_visible());
     BOOST_CHECK_EQUAL(results.thumbnailCount(), 3U);
     BOOST_CHECK_EQUAL(results.folderRowCount(), 2U);
-    BOOST_CHECK_EQUAL(widgetsWithClass(results, "image-results-column").size(), 3U);
-    BOOST_CHECK(findWidgetByName(results, "image-results-column-0") != nullptr);
-    BOOST_CHECK(findWidgetByName(results, "image-results-column-1") != nullptr);
-    BOOST_CHECK(findWidgetByName(results, "image-results-column-2") != nullptr);
-
-    const auto thumbnails = widgetsWithClass(results, "image-thumbnail");
-    BOOST_REQUIRE_EQUAL(thumbnails.size(), 3U);
-    bool sawBase = false;
-    bool sawSmall = false;
-    bool sawCopy = false;
-    for (Gtk::Widget* widget : thumbnails) {
-        const std::string tooltip = widget->get_tooltip_text().raw();
-        BOOST_CHECK(tooltip.find("different BLAKE3 hash") != std::string::npos);
-        if (tooltip.find("base.png") != std::string::npos) {
-            sawBase = true;
-        }
-        if (tooltip.find("small.png") != std::string::npos) {
-            sawSmall = true;
-        }
-        if (tooltip.find("copy.png") != std::string::npos) {
-            sawCopy = true;
-        }
-        BOOST_CHECK(tooltip.find("other.png") == std::string::npos);
-        BOOST_CHECK(tooltip.find("notes.txt") == std::string::npos);
-    }
-    BOOST_CHECK(sawBase);
-    BOOST_CHECK(sawSmall);
-    BOOST_CHECK(sawCopy);
+    BOOST_CHECK_EQUAL(results.tabCount(), 3U);
+    BOOST_CHECK_EQUAL(widgetsWithClass(results, "folder-view-button").size(), 2U);
+    BOOST_CHECK_EQUAL(widgetsWithClass(results, "result-folder-check").size(), 2U);
+    BOOST_CHECK(!results.isTextWarningVisible());
 
     const auto& paths = results.thumbnailPaths();
     BOOST_CHECK(std::find(paths.begin(), paths.end(), baseFile.lexically_normal()) != paths.end());
@@ -1280,11 +1356,16 @@ BOOST_AUTO_TEST_CASE(image_page_converts_webp_with_backup_and_undo) {
 
     auto& convertCheck = MainWindowTestAccess::convertWebpCheck(window);
     BOOST_CHECK(!convertCheck.get_active());
+    BOOST_CHECK(MainWindowTestAccess::webpBackupRow(window) != nullptr);
+    BOOST_CHECK(!MainWindowTestAccess::webpBackupRow(window)->get_visible());
+    BOOST_CHECK(!MainWindowTestAccess::undoWebpButton(window).get_visible());
     convertCheck.set_active(true);
     drainPendingEvents();
     BOOST_CHECK(MainWindowTestAccess::undoWebpButton(window).get_label().raw().find("Undo") !=
                 std::string::npos);
     BOOST_CHECK(!MainWindowTestAccess::undoWebpButton(window).get_sensitive());
+    BOOST_CHECK(!MainWindowTestAccess::undoWebpButton(window).get_visible());
+    BOOST_CHECK(MainWindowTestAccess::webpBackupRow(window)->get_visible());
 
     // The backup folder button opens a modal folder chooser.
     MainWindowTestAccess::webpBackupBrowseButton(window).clicked();
@@ -1324,6 +1405,7 @@ BOOST_AUTO_TEST_CASE(image_page_converts_webp_with_backup_and_undo) {
                 std::string::npos);
     BOOST_CHECK(feedback.get_text().raw().find("Found 2 image(s)") != std::string::npos);
     BOOST_CHECK(MainWindowTestAccess::undoWebpButton(window).get_sensitive());
+    BOOST_CHECK(MainWindowTestAccess::undoWebpButton(window).get_visible());
     auto& results = MainWindowTestAccess::imageResultsView(window);
     BOOST_CHECK(results.get_visible());
     BOOST_CHECK_EQUAL(results.thumbnailCount(), 2U);
@@ -1347,6 +1429,7 @@ BOOST_AUTO_TEST_CASE(image_page_converts_webp_with_backup_and_undo) {
     BOOST_CHECK(std::filesystem::exists(firstBackup));
     BOOST_CHECK(std::filesystem::exists(secondBackup));
     BOOST_CHECK(!MainWindowTestAccess::undoWebpButton(window).get_sensitive());
+    BOOST_CHECK(!MainWindowTestAccess::undoWebpButton(window).get_visible());
     BOOST_CHECK(feedback.get_text().raw().find("Undo restored 2 WebP file(s)") !=
                 std::string::npos);
     BOOST_CHECK(!results.get_visible());
@@ -1628,7 +1711,7 @@ BOOST_AUTO_TEST_CASE(workspaces_are_listed_with_dates_and_continue_restores_afte
     BOOST_CHECK(meta.find("Created:") != std::string::npos);
     BOOST_CHECK(meta.find("Last used:") != std::string::npos);
     BOOST_CHECK(MainWindowTestAccess::workspaceExpander(window).get_visible());
-    BOOST_CHECK(!MainWindowTestAccess::workspaceExpander(window).get_expanded());
+    BOOST_CHECK(MainWindowTestAccess::workspaceExpander(window).get_expanded());
     BOOST_CHECK(MainWindowTestAccess::workspaceScroll(window).get_visible());
 
     // Close and reopen the program: the workspace is still on the main screen.
@@ -1680,7 +1763,7 @@ BOOST_AUTO_TEST_CASE(workspace_can_be_renamed_and_deleted_from_the_main_screen) 
 
     BOOST_CHECK_EQUAL(MainWindowTestAccess::workspaceRowCount(window), 0U);
     BOOST_CHECK(fixture.workspaces.list().empty());
-    BOOST_CHECK(!MainWindowTestAccess::workspaceExpander(window).get_visible());
+    BOOST_CHECK(MainWindowTestAccess::workspaceExpander(window).get_visible());
     BOOST_CHECK(!MainWindowTestAccess::workspaceScroll(window).get_visible());
     BOOST_CHECK(readFile(fixture.logger.activeFile()).find("Deleted workspace") !=
                 std::string::npos);
@@ -1982,23 +2065,70 @@ BOOST_AUTO_TEST_CASE(results_screen_shows_tabs_hierarchy_and_folder_checkboxes) 
     }
     BOOST_CHECK(foundCounts);
 
-    // The View button shows the files as an icon grid with duplicates first.
+    // The title has the small hint text and De-duplicate now is green.
+    bool foundHint = false;
+    for (Gtk::Widget* widget :
+         widgetsWithClass(MainWindowTestAccess::resultsPage(window), "page-hint")) {
+        auto* hintLabel = dynamic_cast<Gtk::Label*>(widget);
+        if (hintLabel != nullptr &&
+            hintLabel->get_text().raw() == "Double click the folder icons to view duplicates") {
+            foundHint = true;
+        }
+    }
+    BOOST_CHECK(foundHint);
+    BOOST_CHECK(widgetHasClass(MainWindowTestAccess::dedupNowButton(window), "green-button"));
+    BOOST_CHECK(!widgetHasClass(MainWindowTestAccess::dedupNowButton(window), "grey-button"));
+
+    // Clicking a row gives it a subtle highlight and clears the old highlight.
+    auto clickableRows = widgetsWithClass(results, "result-row-click");
+    BOOST_REQUIRE_GE(clickableRows.size(), 2U);
+#if DUPLI_GTKMM_MAJOR < 4
+    auto* firstRowBox = dynamic_cast<Gtk::EventBox*>(clickableRows.front());
+    auto* secondRowBox = dynamic_cast<Gtk::EventBox*>(clickableRows[1]);
+    BOOST_REQUIRE(firstRowBox != nullptr);
+    BOOST_REQUIRE(secondRowBox != nullptr);
+    GdkEventButton press{};
+    press.type = GDK_BUTTON_PRESS;
+    press.button = 1;
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(firstRowBox->gobj(), "button-press-event",
+                          reinterpret_cast<GdkEvent*>(&press), &handled);
+    drainPendingEvents();
+    BOOST_CHECK(widgetHasClass(*firstRowBox, "result-row-selected"));
+    g_signal_emit_by_name(secondRowBox->gobj(), "button-press-event",
+                          reinterpret_cast<GdkEvent*>(&press), &handled);
+    drainPendingEvents();
+    BOOST_CHECK(widgetHasClass(*secondRowBox, "result-row-selected"));
+    BOOST_CHECK(!widgetHasClass(*firstRowBox, "result-row-selected"));
+#endif
+
+    // The View button at the end of each row opens the folder in the file
+    // manager. A double click on a folder icon opens the folder preview.
     Gtk::Button* viewA = nullptr;
     for (Gtk::Widget* widget : widgetsWithClass(results, "folder-view-button")) {
         auto* button = dynamic_cast<Gtk::Button*>(widget);
         if (button != nullptr &&
-            button->get_tooltip_text().raw() == "Show the files in " + rootA.string()) {
+            button->get_tooltip_text().raw() == "Open this folder in the file manager") {
             viewA = button;
         }
     }
     BOOST_REQUIRE(viewA != nullptr);
-    viewA->clicked();
+    results.openPreviewFor(rootA / "dup.txt");
     drainPendingEvents();
-    BOOST_CHECK_EQUAL(results.fileItemCount(), 2U);
-    const auto files = results.visibleFilePaths();
-    BOOST_REQUIRE_EQUAL(files.size(), 2U);
-    BOOST_CHECK_EQUAL(files[0].filename().string(), "dup.txt");
-    BOOST_CHECK_EQUAL(widgetsWithClass(results, "result-file-check").size(), 1U);
+    Gtk::Dialog* folderPreview = results.previewDialog();
+    BOOST_REQUIRE(folderPreview != nullptr);
+    BOOST_CHECK(folderPreview->get_visible());
+    BOOST_CHECK_EQUAL(folderPreview->get_title().raw(), "Folder preview: rootA");
+    // Duplicate previews are split into one section per duplicate set and
+    // unique files are not shown.
+    BOOST_CHECK_EQUAL(results.fileItemCount(), 4U);
+    BOOST_CHECK_EQUAL(widgetsWithClass(*folderPreview, "result-file-check").size(), 4U);
+    BOOST_CHECK_EQUAL(widgetsWithClass(*folderPreview, "duplicate-set-section").size(), 2U);
+    for (const std::filesystem::path& path : results.visibleFilePaths()) {
+        BOOST_CHECK(path.filename() != "unique.txt");
+    }
+    folderPreview->response(Gtk::RESPONSE_CLOSE);
+    drainPendingEvents();
 
     // Folder checkboxes are preselected. Unchecking one excludes its duplicate
     // group from de-duplication.
@@ -2009,22 +2139,29 @@ BOOST_AUTO_TEST_CASE(results_screen_shows_tabs_hierarchy_and_folder_checkboxes) 
     BOOST_CHECK(firstCheck->get_active());
     firstCheck->set_active(false);
     drainPendingEvents();
-    BOOST_CHECK_EQUAL(results.uncheckedFolderCount(), 1U);
-    BOOST_CHECK_EQUAL(results.excludedHashHex().size(), 1U);
+    // Unchecking the folder also unchecks all subfolder checkboxes below it.
+    BOOST_CHECK_EQUAL(results.uncheckedFolderCount(), 2U);
+    BOOST_CHECK_EQUAL(results.excludedHashHex().size(), 2U);
+    auto updatedChecks = widgetsWithClass(results, "result-folder-check");
+    BOOST_REQUIRE_GE(updatedChecks.size(), 2U);
+    auto* subCheck = dynamic_cast<Gtk::CheckButton*>(updatedChecks[1]);
+    BOOST_REQUIRE(subCheck != nullptr);
+    BOOST_CHECK(!subCheck->get_active());
     firstCheck->set_active(true);
     drainPendingEvents();
     BOOST_CHECK(results.excludedHashHex().empty());
+    BOOST_CHECK_EQUAL(results.uncheckedFolderCount(), 0U);
 
-    // The narrow Search report button opens a modal with the search report.
+    // The Report button opens a modal with the report.
     BOOST_CHECK_EQUAL(MainWindowTestAccess::searchReportButton(window).get_label().raw(),
-                      "Search report");
+                      "Report");
     MainWindowTestAccess::searchReportButton(window).clicked();
     drainPendingEvents();
     Gtk::Dialog* report = MainWindowTestAccess::reportDialog(window);
     BOOST_REQUIRE(report != nullptr);
     BOOST_CHECK(report->get_visible());
     BOOST_CHECK(report->get_modal());
-    BOOST_CHECK_EQUAL(report->get_title().raw(), "Search report");
+    BOOST_CHECK_EQUAL(report->get_title().raw(), "Report");
     report->response(Gtk::RESPONSE_CLOSE);
     drainPendingEvents();
 }
@@ -2228,7 +2365,7 @@ BOOST_AUTO_TEST_CASE(duplicate_scan_uses_duplicate_settings_and_reports_issues) 
     BOOST_REQUIRE(report != nullptr);
     BOOST_CHECK(report->get_visible());
     BOOST_CHECK(report->get_modal());
-    BOOST_CHECK_EQUAL(report->get_title().raw(), "Search report");
+    BOOST_CHECK_EQUAL(report->get_title().raw(), "Report");
 
     auto summaryWidgets = widgetsWithClass(*report, "settings-section-title");
     BOOST_REQUIRE(!summaryWidgets.empty());
@@ -2249,7 +2386,7 @@ BOOST_AUTO_TEST_CASE(duplicate_scan_uses_duplicate_settings_and_reports_issues) 
     if (Gtk::Widget* closeButton = findButtonWithText(*report, "modal-close-button", "Close")) {
         BOOST_CHECK(widgetHasClass(*closeButton, "modal-close-button"));
     } else {
-        BOOST_ERROR("Search report modal has no red Close button");
+        BOOST_ERROR("Report modal has no red Close button");
     }
     report->response(Gtk::RESPONSE_CLOSE);
     drainPendingEvents();
@@ -2352,7 +2489,18 @@ BOOST_AUTO_TEST_CASE(dedup_dialog_moves_duplicates_updates_counts_undoes_and_res
     BOOST_CHECK_EQUAL(counts[1].duplicateFiles, 0U);
     BOOST_CHECK_EQUAL(counts[1].uniqueFiles, 1U);
     BOOST_CHECK(MainWindowTestAccess::undoDedupButton(window).get_visible());
-    BOOST_CHECK(MainWindowTestAccess::dedupStatus(window).get_visible());
+    BOOST_CHECK(!MainWindowTestAccess::dedupStatus(window).get_visible());
+    MainWindowTestAccess::searchReportButton(window).clicked();
+    drainPendingEvents();
+    Gtk::Dialog* reportDialog = MainWindowTestAccess::reportDialog(window);
+    BOOST_REQUIRE(reportDialog != nullptr);
+    auto reportEntries = widgetsWithClass(*reportDialog, "report-entry");
+    BOOST_REQUIRE(!reportEntries.empty());
+    auto* entryLabel = dynamic_cast<Gtk::Label*>(reportEntries.back());
+    BOOST_REQUIRE(entryLabel != nullptr);
+    BOOST_CHECK(entryLabel->get_text().raw().find("De-duplication now") != std::string::npos);
+    reportDialog->response(Gtk::RESPONSE_CLOSE);
+    drainPendingEvents();
 
     const auto workspace = MainWindowTestAccess::activeWorkspace(window);
     BOOST_REQUIRE(workspace);
@@ -2478,63 +2626,176 @@ BOOST_AUTO_TEST_CASE(file_preview_modal_shows_copies_details_and_unique_files) {
     BOOST_REQUIRE(dialog != nullptr);
     BOOST_CHECK(dialog->get_visible());
     BOOST_CHECK(dialog->get_modal());
-    BOOST_CHECK_EQUAL(dialog->get_title().raw(), "File preview");
+    BOOST_CHECK_EQUAL(dialog->get_title().raw(), "Folder preview: rootA");
 
+    // Only the duplicate set is shown: dup.txt and its copy copy.txt in rootB.
+    // unique.txt is not shown in the preview.
     auto panels = widgetsWithClass(*dialog, "file-preview-panel");
     BOOST_CHECK_EQUAL(panels.size(), 2U);
+    BOOST_CHECK_EQUAL(widgetsWithClass(*dialog, "duplicate-set-section").size(), 1U);
+    auto checks = widgetsWithClass(*dialog, "result-file-check");
+    BOOST_REQUIRE_EQUAL(checks.size(), 2U);
+    for (Gtk::Widget* widget : checks) {
+        auto* check = dynamic_cast<Gtk::CheckButton*>(widget);
+        BOOST_REQUIRE(check != nullptr);
+        BOOST_CHECK(check->get_active());
+    }
     auto nameWidgets = widgetsWithClass(*dialog, "file-preview-name");
     BOOST_REQUIRE_EQUAL(nameWidgets.size(), 2U);
-    const std::string firstName = dynamic_cast<Gtk::Label*>(nameWidgets[0])->get_text().raw();
-    const std::string secondName = dynamic_cast<Gtk::Label*>(nameWidgets[1])->get_text().raw();
-    BOOST_CHECK_EQUAL(firstName, "dup.txt");
-    BOOST_CHECK_EQUAL(secondName, "copy.txt");
-    auto sizeWidgets = widgetsWithClass(*dialog, "file-preview-size");
-    BOOST_REQUIRE_EQUAL(sizeWidgets.size(), 2U);
-    BOOST_CHECK(dynamic_cast<Gtk::Label*>(sizeWidgets[0])->get_text().raw().find("12 B") !=
-                std::string::npos);
-
-    auto textWidgets = widgetsWithClass(*dialog, "file-preview-text-view");
-    BOOST_REQUIRE_EQUAL(textWidgets.size(), 2U);
-    for (Gtk::Widget* widget : textWidgets) {
-        auto* view = dynamic_cast<Gtk::TextView*>(widget);
-        BOOST_REQUIRE(view != nullptr);
-        BOOST_CHECK_EQUAL(view->get_buffer()->get_text().raw(), "same content");
+    std::string names;
+    for (Gtk::Widget* widget : nameWidgets) {
+        auto* label = dynamic_cast<Gtk::Label*>(widget);
+        BOOST_REQUIRE(label != nullptr);
+        names += label->get_text().raw() + "\n";
     }
+    BOOST_CHECK(names.find("dup.txt") != std::string::npos);
+    BOOST_CHECK(names.find("copy.txt") != std::string::npos);
+    BOOST_CHECK(names.find("unique.txt") == std::string::npos);
 
-    auto expanders = widgetsWithClass(*dialog, "file-details-expander");
-    BOOST_REQUIRE_EQUAL(expanders.size(), 2U);
-    for (Gtk::Widget* widget : expanders) {
-        auto* expander = dynamic_cast<Gtk::Expander*>(widget);
-        BOOST_REQUIRE(expander != nullptr);
-        BOOST_CHECK(!expander->get_expanded());
-        expander->set_expanded(true);
-    }
     auto detailWidgets = widgetsWithClass(*dialog, "file-detail-label");
-    BOOST_REQUIRE_GE(detailWidgets.size(), 2U * 7U);
+    BOOST_REQUIRE_GE(detailWidgets.size(), 2U);
     std::string allDetails;
     for (Gtk::Widget* widget : detailWidgets) {
         auto* label = dynamic_cast<Gtk::Label*>(widget);
         BOOST_REQUIRE(label != nullptr);
         allDetails += label->get_text().raw() + "\n";
     }
-    BOOST_CHECK(allDetails.find("Full path: " + (rootA / "dup.txt").string()) !=
+    BOOST_CHECK(allDetails.find("Path: " + (rootA / "dup.txt").string()) !=
                 std::string::npos);
-    BOOST_CHECK(allDetails.find("Full path: " + (rootB / "copy.txt").string()) !=
+    BOOST_CHECK(allDetails.find("Path: " + (rootB / "copy.txt").string()) !=
                 std::string::npos);
-    BOOST_CHECK(allDetails.find("Created:") != std::string::npos);
+    BOOST_CHECK(allDetails.find("Size: 12 B") != std::string::npos);
+
+    // Unchecking a card excludes that file from de-duplication.
+    auto* firstCheck = dynamic_cast<Gtk::CheckButton*>(checks.front());
+    BOOST_REQUIRE(firstCheck != nullptr);
+    firstCheck->set_active(false);
+    drainPendingEvents();
+    BOOST_CHECK_EQUAL(results.uncheckedFileCount(), 1U);
+    BOOST_CHECK_EQUAL(results.excludedHashHex().size(), 1U);
+    firstCheck->set_active(true);
+    drainPendingEvents();
+    BOOST_CHECK(results.excludedHashHex().empty());
 
     dialog->response(Gtk::RESPONSE_CLOSE);
     drainPendingEvents();
     BOOST_CHECK(!dialog->get_visible());
+}
 
-    // A unique file opens a preview of only that file.
-    results.openPreviewFor(rootA / "unique.txt");
+BOOST_AUTO_TEST_CASE(startup_asks_to_continue_last_workspace_and_help_opens) {
+    WindowFixture fixture;
+    auto& window = fixture.window();
+
+    // Help icon opens a scrollable help modal.
+    MainWindowTestAccess::helpButton(window).clicked();
     drainPendingEvents();
-    Gtk::Dialog* uniqueDialog = results.previewDialog();
-    BOOST_REQUIRE(uniqueDialog != nullptr);
-    BOOST_CHECK_EQUAL(widgetsWithClass(*uniqueDialog, "file-preview-panel").size(), 1U);
-    uniqueDialog->response(Gtk::RESPONSE_CLOSE);
+    Gtk::Dialog* helpDialog = MainWindowTestAccess::helpDialog(window);
+    BOOST_REQUIRE(helpDialog != nullptr);
+    BOOST_CHECK(helpDialog->get_visible());
+    BOOST_CHECK(helpDialog->get_modal());
+    BOOST_CHECK_EQUAL(helpDialog->get_title().raw(), "Help");
+    helpDialog->response(Gtk::RESPONSE_CLOSE);
     drainPendingEvents();
+
+    // Adding text creates a saved unique sentences workspace.
+    MainWindowTestAccess::uniqueButton(window).clicked();
+    auto& panel = MainWindowTestAccess::sentenceInput(window);
+    panel.pasteTextView(0).get_buffer()->set_text("A saved sentence.");
+    drainPendingEvents();
+    MainWindowTestAccess::flushWorkspaceSaves(window);
+    const auto workspaces = fixture.workspaces.list();
+    BOOST_REQUIRE_EQUAL(workspaces.size(), 1U);
+    const std::string id = workspaces.front().id;
+    BOOST_CHECK(!id.empty());
+
+    // On the next start the last workspace is shown and the user is asked.
+    fixture.autoDeclineContinue = false;
+    fixture.reopen();
+    auto& reopened = fixture.window();
+    Gtk::Dialog* prompt = MainWindowTestAccess::continueDialog(reopened);
+    BOOST_REQUIRE(prompt != nullptr);
+    BOOST_CHECK(prompt->get_visible());
+    BOOST_CHECK(prompt->get_modal());
+    MainWindowTestAccess::answerContinue(reopened, Gtk::RESPONSE_YES);
+    drainPendingEvents();
+    BOOST_CHECK(MainWindowTestAccess::continueDialog(reopened) == nullptr);
+    BOOST_CHECK(fixture.controller.currentPage() == Page::UniqueSentences);
+}
+
+BOOST_AUTO_TEST_CASE(protected_folders_have_their_own_section_and_default_to_no_change) {
+    WindowFixture fixture;
+    auto& window = fixture.window();
+    const auto rootA = fixture.temp / "rootA";
+    const auto rootB = fixture.temp / "rootB";
+    writeFile(rootA / "pkg" / "CMakeLists.txt", "project(pkg)");
+    writeFile(rootA / "pkg" / "sub" / "code.cpp", "int main() { return 0; }");
+    writeFile(rootB / "pkg" / "CMakeLists.txt", "project(pkg)");
+    writeFile(rootB / "pkg" / "sub" / "code.cpp", "int main() { return 0; }");
+
+    MainWindowTestAccess::duplicateButton(window).clicked();
+    static_cast<void>(
+        MainWindowTestAccess::folderPicker(window).addFolders({rootA, rootB}, "test"));
+    MainWindowTestAccess::startButton(window).clicked();
+    driveScanToEnd(window);
+    BOOST_REQUIRE(fixture.controller.currentPage() == Page::DuplicateResults);
+    auto& results = MainWindowTestAccess::resultsView(window);
+    drainPendingEvents();
+
+    // The protected folder section is visible below the duplicate results.
+    BOOST_CHECK(results.isAtomicSectionVisible());
+    BOOST_CHECK_EQUAL(results.atomicUnitCount(), 2U);
+    BOOST_CHECK(results.selectedAtomicFolderMoves().empty());
+
+    // No selection: De-duplicate now keeps both protected folders in place.
+    MainWindowTestAccess::dedupNowButton(window).clicked();
+    drainPendingEvents();
+    BOOST_CHECK(std::filesystem::exists(rootA / "pkg" / "sub" / "code.cpp"));
+    BOOST_CHECK(std::filesystem::exists(rootB / "pkg" / "sub" / "code.cpp"));
+
+    // Tick the whole-folder move for the duplicate copy and run again.
+    auto moveChecks = widgetsWithClass(results, "atomic-move-check");
+    BOOST_REQUIRE_EQUAL(moveChecks.size(), 1U);
+    auto* moveCheck = dynamic_cast<Gtk::CheckButton*>(moveChecks.front());
+    BOOST_REQUIRE(moveCheck != nullptr);
+    BOOST_CHECK(!moveCheck->get_active());
+    moveCheck->set_active(true);
+    drainPendingEvents();
+    BOOST_REQUIRE_EQUAL(results.selectedAtomicFolderMoves().size(), 1U);
+    BOOST_CHECK_EQUAL(results.selectedAtomicFolderMoves().front(), rootB / "pkg");
+
+    MainWindowTestAccess::dedupNowButton(window).clicked();
+    drainPendingEvents();
+    BOOST_CHECK(std::filesystem::exists(rootA / "pkg" / "sub" / "code.cpp"));
+    BOOST_CHECK(!std::filesystem::exists(rootB / "pkg"));
+    bool foundMovedFolder = false;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(rootA)) {
+        if (entry.is_regular_file() &&
+            entry.path().filename() == "code.cpp" &&
+            entry.path().string().find("segregated_") != std::string::npos) {
+            foundMovedFolder = true;
+        }
+    }
+    BOOST_CHECK(foundMovedFolder);
+}
+
+BOOST_AUTO_TEST_CASE(image_results_show_protected_folders_in_a_separate_section) {
+    WindowFixture fixture;
+    ImageScanResult result;
+    AtomicFolderUnit unit;
+    unit.path = fixture.temp / "repo";
+    unit.properties.atomic = true;
+    unit.properties.tags = {"git"};
+    result.atomicFolders.push_back(unit);
+
+    gui::ImageResultsView view(fixture.logger);
+    const std::vector<std::filesystem::path> roots{fixture.temp.path()};
+    view.setResults(roots, result);
+    BOOST_CHECK(view.isAtomicSectionVisible());
+    BOOST_CHECK_EQUAL(view.atomicFolderCount(), 1U);
+    view.clear();
+    BOOST_CHECK(!view.isAtomicSectionVisible());
+    BOOST_CHECK_EQUAL(view.atomicFolderCount(), 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

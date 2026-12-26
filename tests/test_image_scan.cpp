@@ -92,7 +92,7 @@ BOOST_AUTO_TEST_CASE(scan_finds_only_images_and_flags_different_blake3_matches) 
     }
 
     const ImageScanResult result =
-        scanImageFolders({rootA, rootB, rootC}, ImageHashAlgorithm::PHash, 1.0);
+        scanImageFolders({rootA, rootB, rootC}, ImageHashAlgorithm::PHash, 24);
     BOOST_CHECK_EQUAL(result.imageCount, 4U);
     BOOST_CHECK_EQUAL(result.records.size(), 4U);
     BOOST_CHECK(result.errors.empty());
@@ -149,7 +149,7 @@ BOOST_AUTO_TEST_CASE(same_blake3_only_matches_are_not_perceptual_only_and_webp_i
     BOOST_REQUIRE(cv::imwrite(webp.string(), makeOther(120, 160)));
 
     const ImageScanResult result =
-        scanImageFolders({root}, ImageHashAlgorithm::PHash, 1.0);
+        scanImageFolders({root}, ImageHashAlgorithm::PHash, 24);
     BOOST_CHECK_EQUAL(result.imageCount, 3U);
     BOOST_REQUIRE_EQUAL(result.pairs.size(), 1U);
     BOOST_CHECK(result.pairs.front().sameBlake3);
@@ -164,9 +164,25 @@ BOOST_AUTO_TEST_CASE(same_blake3_only_matches_are_not_perceptual_only_and_webp_i
     BOOST_CHECK(sawWebp);
 
     const ImageScanResult missing =
-        scanImageFolders({temp.path() / "missing"}, ImageHashAlgorithm::PHash, 1.0);
+        scanImageFolders({temp.path() / "missing"}, ImageHashAlgorithm::PHash, 24);
     BOOST_CHECK_EQUAL(missing.imageCount, 0U);
     BOOST_CHECK(!missing.errors.empty());
+}
+
+BOOST_AUTO_TEST_CASE(image_scan_notes_atomic_folders) {
+    test::TempDirectory temp;
+    const auto root = temp.path() / "root";
+    const auto repo = root / "repo";
+    std::filesystem::create_directories(repo / ".git");
+    {
+        std::ofstream head(repo / ".git" / "HEAD");
+        head << "ref: refs/heads/main";
+    }
+    BOOST_REQUIRE(cv::imwrite((repo / "photo.png").string(), makePattern(60, 80)));
+    const ImageScanResult result = scanImageFolders({root}, ImageHashAlgorithm::PHash, 24);
+    BOOST_REQUIRE_EQUAL(result.atomicFolders.size(), 1U);
+    BOOST_CHECK_EQUAL(result.atomicFolders.front().path, repo.lexically_normal());
+    BOOST_CHECK(result.atomicFolders.front().properties.atomic);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

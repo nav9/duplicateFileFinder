@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -10,9 +11,9 @@
 #include <utility>
 
 #include <gdkmm/pixbuf.h>
-#include <memory>
-
+#include <giomm/appinfo.h>
 #include <glibmm/convert.h>
+#include <memory>
 
 #include "core/crypto/blake3_hash.hpp"
 #include "core/filesystem/file_preview.hpp"
@@ -64,32 +65,18 @@ std::string recordKey(const ScanRecord& record) {
     return std::string(record.isDirectory ? "D:" : "F:") + Blake3Hasher::toHex(record.hash);
 }
 
-std::string lowerExtension(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext;
-}
-
-std::string fileIconName(const std::filesystem::path& path) {
-    const std::string ext = lowerExtension(path);
-    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".bmp" ||
-        ext == ".tif" || ext == ".tiff" || ext == ".webp" || ext == ".svg") {
-        return "image-x-generic";
+void openFolderInFileManager(const std::filesystem::path& folder, RotatingFileLogger& logger) {
+    if (folder.empty()) {
+        return;
     }
-    if (ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov" || ext == ".webm" ||
-        ext == ".mpg" || ext == ".mpeg") {
-        return "video-x-generic";
+    try {
+        const std::string uri = Glib::filename_to_uri(folder.lexically_normal().string()).raw();
+        if (!Gio::AppInfo::launch_default_for_uri(uri)) {
+            logger.warning("No default file manager opened folder: " + folder.string());
+        }
+    } catch (const std::exception& exception) {
+        logger.warning("Could not open folder " + folder.string() + ": " + exception.what());
     }
-    if (ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".m4a") {
-        return "audio-x-generic";
-    }
-    if (ext == ".txt" || ext == ".md" || ext == ".json" || ext == ".toml" || ext == ".xml" ||
-        ext == ".html" || ext == ".css" || ext == ".js" || ext == ".py" || ext == ".cpp" ||
-        ext == ".hpp" || ext == ".c" || ext == ".h") {
-        return "text-x-generic";
-    }
-    return "binary";
 }
 
 Gtk::Image& makeIcon(const Glib::ustring& iconName, int size) {
@@ -104,6 +91,50 @@ Gtk::Image& makeIcon(const Glib::ustring& iconName, int size) {
     return image;
 }
 
+void clearBox(Gtk::Box& box) {
+    for (Gtk::Widget* child : box.get_children()) {
+        box.remove(*child);
+    }
+}
+
+std::string atomicTagText(const std::vector<std::string>& tags) {
+    std::string text;
+    const auto add = [&text](const std::string& part) {
+        if (!text.empty()) {
+            text += ", ";
+        }
+        text += part;
+    };
+    for (const std::string& tag : tags) {
+        if (tag == "git") {
+            add("Git folder");
+        } else if (tag == "vcs") {
+            add("Version-control folder");
+        } else if (tag == "html") {
+            add("HTML files");
+        } else if (tag == "html-resources") {
+            add("HTML with local resources and assets");
+        } else if (tag == "app-bundle") {
+            add("macOS application bundle or package");
+        } else if (tag == "project") {
+            add("Software project");
+        } else if (tag == "game-project") {
+            add("Game project");
+        } else if (tag == "creative-project") {
+            add("Creative project");
+        } else if (tag == "media-project") {
+            add("Media project");
+        } else if (tag == "build-tree") {
+            add("Build tree");
+        } else if (tag == "package-tree") {
+            add("Package tree");
+        } else if (!tag.empty()) {
+            add(tag);
+        }
+    }
+    return text.empty() ? std::string("Protected folder") : text;
+}
+
 } // namespace
 
 struct ResultsView::Impl final {
@@ -111,7 +142,6 @@ struct ResultsView::Impl final {
         const ScanRecord* record{nullptr};
         std::filesystem::path path;
         std::string name;
-        std::string hashKey;
         std::uint64_t ownDuplicateFiles{0U};
         std::uint64_t ownUniqueFiles{0U};
         std::uint64_t subfolderDuplicateFiles{0U};
@@ -139,12 +169,19 @@ struct ResultsView::Impl final {
     std::unordered_set<std::string> uncheckedFolders;
     std::unordered_set<std::string> uncheckedFiles;
     std::unordered_set<std::string> excludedHex;
+    std::unordered_map<std::string, Gtk::CheckButton*> folderChecks;
+    Gtk::Widget* highlightedRow{nullptr};
     Gtk::ScrolledWindow scroll;
     Gtk::Notebook notebook;
     std::unique_ptr<Gtk::Dialog> previewModal;
     std::size_t folderRows{0U};
     std::size_t fileItems{0U};
     std::vector<std::filesystem::path> shownFiles;
+    Gtk::Box atomicSection;
+    Gtk::ScrolledWindow atomicScroll;
+    Gtk::Box atomicList;
+    std::size_t atomicUnits{0U};
+    std::vector<std::filesystem::path> atomicMoves;
 
     void buildLayout() {
         owner.set_orientation(kOrientationVertical);
@@ -167,6 +204,52 @@ struct ResultsView::Impl final {
         scroll.add(notebook);
 #endif
         appendToBox(owner, scroll, true);
+
+        atomicSection.set_orientation(kOrientationVertical);
+        atomicSection.set_spacing(4);
+        atomicSection.set_margin_start(4);
+        atomicSection.set_margin_end(4);
+        atomicSection.set_margin_bottom(4);
+        addCssClass(atomicSection, "atomic-section");
+        gui::setInitiallyHidden(atomicSection);
+
+        auto& atomicHeading = makeManaged<Gtk::Label>();
+        atomicHeading.set_markup(
+            "<b>Protected folders (Git folders, HTML with resources, application bundles, "
+            "projects, build trees and package trees)</b>");
+        atomicHeading.set_xalign(0.0F);
+        atomicHeading.set_line_wrap(true);
+        atomicHeading.set_max_width_chars(110);
+        addCssClass(atomicHeading, "atomic-heading");
+        appendToBox(atomicSection, atomicHeading);
+
+        auto& atomicIntro = makeManaged<Gtk::Label>();
+        atomicIntro.set_text(
+            "These folders work only when they stay together. De-duplication never moves "
+            "single files out of them. If you do not tick a folder below, De-duplicate now "
+            "keeps the folder and its files in place. For an exact duplicate folder, tick "
+            "\"Move this complete duplicate folder\" to move the whole copy as one unit to "
+            "the segregation folder. You can undo that move.");
+        atomicIntro.set_xalign(0.0F);
+        atomicIntro.set_line_wrap(true);
+        atomicIntro.set_max_width_chars(110);
+        addCssClass(atomicIntro, "atomic-intro");
+        appendToBox(atomicSection, atomicIntro);
+
+        atomicScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
+        atomicScroll.set_overlay_scrolling(false);
+        atomicScroll.set_hexpand(true);
+        atomicScroll.set_min_content_height(90);
+        atomicScroll.set_max_content_height(230);
+        atomicList.set_orientation(kOrientationVertical);
+        atomicList.set_spacing(2);
+#if DUPLI_GTKMM_MAJOR >= 4
+        atomicScroll.set_child(atomicList);
+#else
+        atomicScroll.add(atomicList);
+#endif
+        appendToBox(atomicSection, atomicScroll);
+        appendToBox(owner, atomicSection);
     }
 
     void computeCounts(FolderNode& node) {
@@ -191,25 +274,22 @@ struct ResultsView::Impl final {
     }
 
     std::unique_ptr<FolderNode> buildTree(const std::filesystem::path& root) {
-        const std::string rootKey = pathKey(root);
         std::unordered_map<std::string, FolderNode*> byKey;
         std::unordered_map<std::string, std::unique_ptr<FolderNode>> owners;
 
         auto rootNode = std::make_unique<FolderNode>();
         rootNode->path = root;
         rootNode->name = root.filename().string().empty() ? root.string() : displayName(root);
-        rootNode->hashKey = "D:";
-        byKey[rootKey] = rootNode.get();
-        owners[rootKey] = std::move(rootNode);
+        byKey[pathKey(root)] = rootNode.get();
+        owners[pathKey(root)] = std::move(rootNode);
 
         for (const ScanRecord& record : records) {
             if (!record.isDirectory || !isUnder(record.path, root)) {
                 continue;
             }
             const std::string key = pathKey(record.path);
-            if (key == rootKey) {
-                owners[rootKey]->record = &record;
-                owners[rootKey]->hashKey = recordKey(record);
+            if (key == pathKey(root)) {
+                owners[key]->record = &record;
                 continue;
             }
             if (owners.find(key) != owners.end()) {
@@ -219,7 +299,6 @@ struct ResultsView::Impl final {
             node->record = &record;
             node->path = record.path;
             node->name = displayName(record.path);
-            node->hashKey = recordKey(record);
             byKey[key] = node.get();
             owners[key] = std::move(node);
         }
@@ -235,20 +314,20 @@ struct ResultsView::Impl final {
                    byKey[right]->path.lexically_normal().string().size();
         });
         for (const std::string& key : keys) {
-            if (key == rootKey) {
+            if (key == pathKey(root)) {
                 continue;
             }
             FolderNode* node = byKey[key];
             std::filesystem::path parentPath = node->path.parent_path();
-            FolderNode* parent = byKey[rootKey];
+            FolderNode* parent = byKey[pathKey(root)];
             for (;;) {
                 const auto found = byKey.find(pathKey(parentPath));
                 if (found != byKey.end() && found->second != node) {
                     parent = found->second;
                     break;
                 }
-                const std::string parentKey = pathKey(parentPath);
-                if (parentKey == rootKey || parentPath.parent_path() == parentPath) {
+                if (pathKey(parentPath) == pathKey(root) ||
+                    parentPath.parent_path() == parentPath) {
                     break;
                 }
                 parentPath = parentPath.parent_path();
@@ -261,7 +340,7 @@ struct ResultsView::Impl final {
             if (record.isDirectory || !isUnder(record.path, root)) {
                 continue;
             }
-            FolderNode* parent = byKey[rootKey];
+            FolderNode* parent = byKey[pathKey(root)];
             const auto found = byKey.find(pathKey(record.path.parent_path()));
             if (found != byKey.end()) {
                 parent = found->second;
@@ -293,7 +372,7 @@ struct ResultsView::Impl final {
                 self(self, *child);
             }
         };
-        std::unique_ptr<FolderNode> result = std::move(owners[rootKey]);
+        std::unique_ptr<FolderNode> result = std::move(owners[pathKey(root)]);
         sortNode(sortNode, *result);
         computeCounts(*result);
         return result;
@@ -331,48 +410,137 @@ struct ResultsView::Impl final {
         }
     }
 
-    void showFilePreview(const ScanRecord& record) {
+    void highlightRow(Gtk::Widget& row) {
+        if (highlightedRow == &row) {
+            return;
+        }
+        if (highlightedRow != nullptr) {
+            removeCssClass(*highlightedRow, "result-row-selected");
+        }
+        highlightedRow = &row;
+        addCssClass(row, "result-row-selected");
+    }
+
+    void addFileCard(Gtk::Box& parentBox, const ScanRecord& record, bool duplicate) {
+        auto& card = makeManaged<Gtk::Box>();
+        card.set_orientation(kOrientationVertical);
+        card.set_spacing(3);
+        addCssClass(card, "file-preview-panel");
+
+        auto& topRow = makeManaged<Gtk::Box>();
+        topRow.set_orientation(kOrientationHorizontal);
+        topRow.set_spacing(4);
+        auto& check = makeManaged<Gtk::CheckButton>();
+        check.set_active(uncheckedFiles.count(pathKey(record.path)) == 0U);
+        check.set_tooltip_text("Include this file in de-duplication");
+        addCssClass(check, "result-file-check");
+        const std::string fileKey = pathKey(record.path);
+        check.signal_toggled().connect([this, fileKey, &check] {
+            if (check.get_active()) {
+                uncheckedFiles.erase(fileKey);
+            } else {
+                uncheckedFiles.insert(fileKey);
+            }
+            recomputeExclusions();
+        });
+        appendToBox(topRow, check);
+        auto& nameLabel = makeManaged<Gtk::Label>();
+        nameLabel.set_markup("<b>" + Glib::Markup::escape_text(displayName(record.path)) + "</b>" +
+                             (duplicate ? "  (duplicate)" : "  (unique)"));
+        nameLabel.set_xalign(0.0F);
+        nameLabel.set_ellipsize(kEllipsizeMiddle);
+        nameLabel.set_tooltip_text(record.path.string());
+        addCssClass(nameLabel, "file-preview-name");
+        appendToBox(topRow, nameLabel, true);
+        appendToBox(card, topRow);
+
+        const FileDetails details = readFileDetails(record.path);
+        auto addDetail = [&card](const std::string& text) {
+            auto& label = makeManaged<Gtk::Label>();
+            label.set_text(text);
+            label.set_xalign(0.0F);
+            label.set_line_wrap(true);
+            label.set_max_width_chars(90);
+            addCssClass(label, "file-detail-label");
+            appendToBox(card, label);
+        };
+        addDetail("Path: " + details.path.string());
+        addDetail("Size: " + formatBytes(details.size) + " (" +
+                  std::to_string(details.size) + " bytes)  |  Modified: " + details.modified +
+                  "  |  Permissions: " + details.permissions);
+
+        const FilePreview preview = loadFilePreview(record.path, 200);
+        if (preview.ok && (preview.kind == FilePreviewKind::Image ||
+                           preview.kind == FilePreviewKind::Video)) {
+            if (!preview.rgb.empty() && preview.width > 0 && preview.height > 0) {
+                auto pixbuf = Gdk::Pixbuf::create_from_data(
+                    preview.rgb.data(), Gdk::COLORSPACE_RGB, false, 8, preview.width,
+                    preview.height, preview.width * 3);
+                if (pixbuf) {
+                    const double scale =
+                        std::min(1.0, std::min(180.0 / pixbuf->get_width(),
+                                               120.0 / pixbuf->get_height()));
+                    auto shown = pixbuf->copy();
+                    if (scale < 1.0) {
+                        shown = shown->scale_simple(
+                            std::max(1, static_cast<int>(shown->get_width() * scale)),
+                            std::max(1, static_cast<int>(shown->get_height() * scale)),
+                            Gdk::INTERP_BILINEAR);
+                    }
+#if DUPLI_GTKMM_MAJOR >= 4
+                    auto& image = makeManaged<Gtk::Picture>();
+                    image.set_pixbuf(shown);
+#else
+                    auto& image = makeManaged<Gtk::Image>();
+                    image.set(shown);
+#endif
+                    addCssClass(image, "file-preview-image");
+                    appendToBox(card, image);
+                }
+            }
+            if (preview.kind == FilePreviewKind::Video) {
+                addDetail("Video first frame preview");
+            }
+        } else if (preview.ok && preview.kind == FilePreviewKind::Text) {
+            std::string text = preview.text;
+            if (text.size() > 400U) {
+                text.resize(400U);
+                text += "\n...";
+            }
+            addDetail("Text preview:\n" + text);
+        } else {
+            addDetail(preview.error.empty() ? "No preview is available for this file type."
+                                            : "No preview: " + preview.error);
+        }
+        appendToBox(parentBox, card);
+        shownFiles.push_back(record.path);
+        ++fileItems;
+    }
+
+    void showFolderPreview(const FolderNode& node) {
         if (previewModal) {
             gui::hideWindow(*previewModal);
             previewModal.reset();
         }
-        const std::string key = recordKey(record);
-        std::vector<const ScanRecord*> copies;
-        for (const ScanRecord& candidate : records) {
-            if (!candidate.isDirectory && recordKey(candidate) == key) {
-                copies.push_back(&candidate);
-            }
-        }
-        std::vector<const ScanRecord*> ordered;
-        ordered.push_back(&record);
-        std::sort(copies.begin(), copies.end(), [](const ScanRecord* left, const ScanRecord* right) {
-            return left->path.string() < right->path.string();
-        });
-        for (const ScanRecord* copy : copies) {
-            if (copy->path != record.path) {
-                ordered.push_back(copy);
-            }
-        }
-
         try {
             Gtk::Window* parent = dynamic_cast<Gtk::Window*>(owner.get_toplevel());
 #if DUPLI_GTKMM_MAJOR >= 4
-            if (parent != nullptr) {
-                previewModal = std::make_unique<Gtk::Dialog>("File preview", *parent, true);
-            } else {
-                previewModal = std::make_unique<Gtk::Dialog>("File preview");
-            }
+            previewModal = parent != nullptr
+                               ? std::make_unique<Gtk::Dialog>("Folder preview: " + node.name,
+                                                               *parent, true)
+                               : std::make_unique<Gtk::Dialog>("Folder preview: " + node.name);
 #else
             previewModal = std::make_unique<Gtk::Dialog>();
-            previewModal->set_title("File preview");
+            previewModal->set_title("Folder preview: " + node.name);
             if (parent != nullptr) {
                 previewModal->set_transient_for(*parent);
             }
             previewModal->set_modal(true);
 #endif
             addCssClass(*previewModal, "file-preview-dialog");
-            previewModal->set_default_size(760, 520);
-            if (Gtk::Button* closeButton = previewModal->add_button("Close", Gtk::RESPONSE_CLOSE)) {
+            previewModal->set_default_size(900, 640);
+            if (Gtk::Button* closeButton =
+                    previewModal->add_button("Close", Gtk::RESPONSE_CLOSE)) {
                 addCssClass(*closeButton, "modal-close-button");
             }
             previewModal->signal_response().connect([this](int) {
@@ -391,360 +559,407 @@ struct ResultsView::Impl final {
             content->set_margin_bottom(8);
 
             auto& heading = makeManaged<Gtk::Label>();
-            heading.set_text("File preview: " + displayName(record.path) + " - " +
-                             std::to_string(ordered.size()) +
-                             (ordered.size() == 1U ? " copy" : " copies"));
+            heading.set_text("Folder preview: " + displayName(node.path));
             heading.set_xalign(0.0F);
+            heading.set_ellipsize(kEllipsizeMiddle);
+            heading.set_tooltip_text(node.path.string());
             addCssClass(heading, "file-preview-heading");
             appendToBox(*content, heading);
 
-            auto& panelsScroll = makeManaged<Gtk::ScrolledWindow>();
-            panelsScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
-            panelsScroll.set_overlay_scrolling(false);
-            panelsScroll.set_hexpand(true);
-            panelsScroll.set_vexpand(true);
-            panelsScroll.set_min_content_height(260);
-            auto& panelsBox = makeManaged<Gtk::Box>();
-            panelsBox.set_orientation(kOrientationHorizontal);
-            panelsBox.set_spacing(8);
-            panelsBox.set_valign(kAlignStart);
-            panelsBox.set_hexpand(true);
+            auto& previewScroll = makeManaged<Gtk::ScrolledWindow>();
+            previewScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
+            previewScroll.set_overlay_scrolling(false);
+            previewScroll.set_hexpand(true);
+            previewScroll.set_vexpand(true);
+            auto& list = makeManaged<Gtk::Box>();
+            list.set_orientation(kOrientationVertical);
+            list.set_spacing(8);
 
-            for (const ScanRecord* copy : ordered) {
-                auto& panel = makeManaged<Gtk::Box>();
-                panel.set_orientation(kOrientationVertical);
-                panel.set_spacing(3);
-                panel.set_size_request(230, -1);
-                addCssClass(panel, "file-preview-panel");
-
-                auto& nameLabel = makeManaged<Gtk::Label>();
-                nameLabel.set_text(displayName(copy->path));
-                nameLabel.set_xalign(0.0F);
-                nameLabel.set_ellipsize(kEllipsizeMiddle);
-                nameLabel.set_tooltip_text(copy->path.string());
-                addCssClass(nameLabel, "file-preview-name");
-                appendToBox(panel, nameLabel);
-
-                auto& sizeLabel = makeManaged<Gtk::Label>();
-                sizeLabel.set_text("Size: " + formatBytes(copy->size) + " (" +
-                                   std::to_string(copy->size) + " bytes)");
-                sizeLabel.set_xalign(0.0F);
-                addCssClass(sizeLabel, "file-preview-size");
-                appendToBox(panel, sizeLabel);
-
-                const FilePreview preview = loadFilePreview(copy->path, 240);
-                if (preview.ok &&
-                    (preview.kind == FilePreviewKind::Image ||
-                     preview.kind == FilePreviewKind::Video)) {
-                    if (!preview.rgb.empty() && preview.width > 0 && preview.height > 0) {
-                        auto pixbuf = Gdk::Pixbuf::create_from_data(
-                            preview.rgb.data(), Gdk::COLORSPACE_RGB, false, 8, preview.width,
-                            preview.height, preview.width * 3);
-                        if (pixbuf) {
-                            const double scale =
-                                std::min(1.0, std::min(220.0 / pixbuf->get_width(),
-                                                       170.0 / pixbuf->get_height()));
-                            auto shown = pixbuf->copy();
-                            if (scale < 1.0) {
-                                shown = shown->scale_simple(
-                                    std::max(1, static_cast<int>(shown->get_width() * scale)),
-                                    std::max(1, static_cast<int>(shown->get_height() * scale)),
-                                    Gdk::INTERP_BILINEAR);
-                            }
-#if DUPLI_GTKMM_MAJOR >= 4
-                            auto& image = makeManaged<Gtk::Picture>();
-                            image.set_pixbuf(shown);
-#else
-                            auto& image = makeManaged<Gtk::Image>();
-                            image.set(shown);
-#endif
-                            addCssClass(image, "file-preview-image");
-                            appendToBox(panel, image);
-                        }
-                    }
-                    if (preview.kind == FilePreviewKind::Video) {
-                        auto& note = makeManaged<Gtk::Label>();
-                        note.set_text("Video first frame");
-                        note.set_xalign(0.0F);
-                        addCssClass(note, "file-preview-note");
-                        appendToBox(panel, note);
-                    }
-                } else if (preview.ok && preview.kind == FilePreviewKind::Text) {
-                    auto& textScroll = makeManaged<Gtk::ScrolledWindow>();
-                    textScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
-                    textScroll.set_overlay_scrolling(false);
-                    textScroll.set_size_request(-1, 120);
-                    addCssClass(textScroll, "file-preview-text-scroll");
-                    auto& textView = makeManaged<Gtk::TextView>();
-                    textView.set_editable(false);
-                    textView.set_cursor_visible(false);
-                    textView.set_wrap_mode(Gtk::WRAP_WORD_CHAR);
-                    addCssClass(textView, "file-preview-text-view");
-                    std::string text = preview.text;
-                    if (text.empty()) {
-                        text = "(empty file)";
-                    } else if (preview.truncated) {
-                        text += "\n...";
-                    }
-                    textView.get_buffer()->set_text(text);
-#if DUPLI_GTKMM_MAJOR >= 4
-                    textScroll.set_child(textView);
-#else
-                    textScroll.add(textView);
-#endif
-                    appendToBox(panel, textScroll);
-                } else {
-                    auto& noPreview = makeManaged<Gtk::Label>();
-                    noPreview.set_text(preview.error.empty()
-                                           ? "No preview is available for this file type."
-                                           : "No preview: " + preview.error);
-                    noPreview.set_xalign(0.0F);
-                    noPreview.set_line_wrap(true);
-                    noPreview.set_max_width_chars(34);
-                    addCssClass(noPreview, "file-preview-empty");
-                    appendToBox(panel, noPreview);
+            // Show each set of duplicates as its own section. Unique files
+            // are not shown in this preview.
+            std::vector<std::string> duplicateKeys;
+            std::unordered_set<std::string> seenDuplicateKeys;
+            for (const ScanRecord& record : records) {
+                if (record.isDirectory || !isUnder(record.path, node.path)) {
+                    continue;
                 }
-
-                auto& expander = makeManaged<Gtk::Expander>();
-                expander.set_label("More details");
-                addCssClass(expander, "file-details-expander");
-                auto& detailsBox = makeManaged<Gtk::Box>();
-                detailsBox.set_orientation(kOrientationVertical);
-                detailsBox.set_spacing(1);
-                detailsBox.set_margin_start(6);
-                const FileDetails details = readFileDetails(copy->path);
-                const auto addDetail = [&detailsBox](const std::string& text) {
-                    auto& label = makeManaged<Gtk::Label>();
-                    label.set_text(text);
-                    label.set_xalign(0.0F);
-                    label.set_line_wrap(true);
-                    label.set_max_width_chars(42);
-                    addCssClass(label, "file-detail-label");
-                    appendToBox(detailsBox, label);
-                };
-                addDetail("Full path: " + details.path.string());
-                addDetail("Name: " + displayName(copy->path));
-                addDetail("Size: " + formatBytes(details.size) + " (" +
-                          std::to_string(details.size) + " bytes)");
-                addDetail("Created: " + details.created);
-                addDetail("Modified: " + details.modified);
-                addDetail("Permissions: " + details.permissions);
-                addDetail(std::string("Kind: ") + (details.isDirectory ? "Folder" : "File"));
-#if DUPLI_GTKMM_MAJOR >= 4
-                expander.set_child(detailsBox);
-#else
-                expander.add(detailsBox);
-#endif
-                expander.set_expanded(false);
-                appendToBox(panel, expander);
-                appendToBox(panelsBox, panel);
+                const std::string key = recordKey(record);
+                const auto count = hashCounts.find(key);
+                if (count == hashCounts.end() || count->second <= 1U) {
+                    continue;
+                }
+                if (seenDuplicateKeys.insert(key).second) {
+                    duplicateKeys.push_back(key);
+                }
             }
-
+            std::size_t setNumber = 0U;
+            for (const std::string& key : duplicateKeys) {
+                const auto count = hashCounts.find(key);
+                const std::size_t copies = count != hashCounts.end() ? count->second : 0U;
+                if (copies <= 1U) {
+                    continue;
+                }
+                ++setNumber;
+                auto& section = makeManaged<Gtk::Box>();
+                section.set_orientation(kOrientationVertical);
+                section.set_spacing(6);
+                addCssClass(section, "duplicate-set-section");
+                auto& setHeading = makeManaged<Gtk::Label>();
+                setHeading.set_markup("<b>Duplicate set " + std::to_string(setNumber) +
+                                      " (" + std::to_string(copies) + " copies)</b>");
+                setHeading.set_xalign(0.0F);
+                addCssClass(setHeading, "duplicate-set-heading");
+                appendToBox(section, setHeading);
+                for (const ScanRecord& candidate : records) {
+                    if (candidate.isDirectory || recordKey(candidate) != key) {
+                        continue;
+                    }
+                    addFileCard(section, candidate, true);
+                }
+                appendToBox(list, section);
+            }
+            if (duplicateKeys.empty()) {
+                auto& empty = makeManaged<Gtk::Label>();
+                empty.set_text("No duplicates in this folder.");
+                empty.set_xalign(0.0F);
+                addCssClass(empty, "empty-label");
+                appendToBox(list, empty);
+            }
 #if DUPLI_GTKMM_MAJOR >= 4
-            panelsScroll.set_child(panelsBox);
+            previewScroll.set_child(list);
 #else
-            panelsScroll.add(panelsBox);
+            previewScroll.add(list);
 #endif
-            appendToBox(*content, panelsScroll, true);
+            appendToBox(*content, previewScroll, true);
             gui::showDialog(*previewModal);
+            previewModal->fullscreen();
             gui::showWidgetTree(*previewModal);
-            logger.info("File preview opened for " + record.path.string() + " with " +
-                        std::to_string(ordered.size()) + " copy/copies");
+            logger.info("Folder preview opened for " + node.path.string() + " with " +
+                        std::to_string(node.files.size()) + " file(s)");
         } catch (const std::exception& exception) {
-            logger.error(std::string("Could not show the file preview: ") + exception.what());
+            logger.error(std::string("Could not show the folder preview: ") + exception.what());
         }
     }
 
-    void addFolderFiles(Gtk::Box& box, FolderNode& node) {
-        auto& flow = makeManaged<Gtk::FlowBox>();
-        flow.set_selection_mode(kSelectionNone);
-        flow.set_max_children_per_line(8);
-        flow.set_min_children_per_line(2);
-        flow.set_homogeneous(true);
-        flow.set_column_spacing(4);
-        flow.set_row_spacing(4);
-        flow.set_hexpand(true);
-        addCssClass(flow, "result-file-grid");
-        flow.set_margin_start(6);
-        flow.set_margin_bottom(4);
-
-        if (node.files.empty()) {
-            auto& empty = makeManaged<Gtk::Label>();
-            empty.set_text("No files in this folder.");
-            empty.set_xalign(0.0F);
-            addCssClass(empty, "empty-label");
-            appendToBox(box, empty);
-            setInitiallyHidden(flow);
-            box.pack_end(flow, false, false, 0U);
+    void addFolderRows(Gtk::Box& parentBox, FolderNode& node, int depth) {
+        if (node.totalDuplicateFiles == 0U) {
             return;
         }
-        for (const ScanRecord* record : node.files) {
-            const std::string key = recordKey(*record);
-            const auto found = hashCounts.find(key);
-            const bool duplicate = found != hashCounts.end() && found->second > 1U;
-            auto& item = makeManaged<Gtk::Box>();
-            item.set_orientation(kOrientationVertical);
-            item.set_spacing(1);
-            item.set_size_request(92, -1);
-            addCssClass(item, "result-file-item");
-
-            auto& topRow = makeManaged<Gtk::Box>();
-            topRow.set_orientation(kOrientationHorizontal);
-            topRow.set_spacing(2);
-            topRow.set_halign(kAlignCenter);
-            if (duplicate) {
-                auto& check = makeManaged<Gtk::CheckButton>();
-                check.set_active(true);
-                check.set_tooltip_text("Include this file and its duplicates in de-duplication");
-                addCssClass(check, "result-file-check");
-                const std::string pathKeyText = pathKey(record->path);
-                check.signal_toggled().connect([this, pathKeyText, &check] {
-                    if (check.get_active()) {
-                        uncheckedFiles.erase(pathKeyText);
-                    } else {
-                        uncheckedFiles.insert(pathKeyText);
-                    }
-                    recomputeExclusions();
-                });
-                appendToBox(topRow, check);
-            }
-            appendToBox(topRow, makeIcon(fileIconName(record->path), 18));
-            appendToBox(item, topRow);
-
-            auto& nameLabel = makeManaged<Gtk::Label>();
-            nameLabel.set_text(displayName(record->path));
-            nameLabel.set_ellipsize(kEllipsizeMiddle);
-            nameLabel.set_max_width_chars(14);
-            nameLabel.set_justify(kJustifyCenter);
-            nameLabel.set_tooltip_text(record->path.string() + "\n" +
-                                       (duplicate ? "Duplicate" : "Unique") + ", " +
-                                       formatBytes(record->size));
-            addCssClass(nameLabel, "result-file-name");
-            if (!duplicate) {
-                addCssClass(nameLabel, "unique-file-name");
-            }
-            appendToBox(item, nameLabel);
-
-            auto& statusLabel = makeManaged<Gtk::Label>();
-            statusLabel.set_text(duplicate ? "duplicate" : "unique");
-            addCssClass(statusLabel, "result-file-status");
-            appendToBox(item, statusLabel);
-
-            const ScanRecord* recordPtr = record;
-#if DUPLI_GTKMM_MAJOR >= 4
-            auto click = Gtk::GestureClick::create();
-            click->set_button(1);
-            click->signal_pressed().connect([this, recordPtr](int pressCount, double, double) {
-                if (pressCount >= 2 && recordPtr != nullptr) {
-                    showFilePreview(*recordPtr);
-                }
-            });
-            item.add_controller(click);
-#else
-            auto& eventBox = makeManaged<Gtk::EventBox>();
-            eventBox.add(item);
-            eventBox.signal_button_press_event().connect(
-                [this, recordPtr](GdkEventButton* event) {
-                    if (event != nullptr && event->type == GDK_2BUTTON_PRESS &&
-                        event->button == 1 && recordPtr != nullptr) {
-                        showFilePreview(*recordPtr);
-                        return true;
-                    }
-                    return false;
-                });
-            flow.add(eventBox);
-#endif
-#if DUPLI_GTKMM_MAJOR >= 4
-            flow.append(item);
-#endif
-            shownFiles.push_back(record->path);
-            ++fileItems;
-        }
-        setInitiallyHidden(flow);
-        box.pack_end(flow, false, false, 0U);
-        (void)box;
-    }
-
-    void buildFolderRows(Gtk::Box& parentBox, FolderNode& node, int depth) {
-        auto& expander = makeManaged<Gtk::Expander>();
-        addCssClass(expander, "result-folder-expander");
         auto& row = makeManaged<Gtk::Box>();
         row.set_orientation(kOrientationHorizontal);
-        row.set_spacing(3);
+        row.set_spacing(4);
+        addCssClass(row, "result-folder-row");
 
         auto& check = makeManaged<Gtk::CheckButton>();
-        check.set_active(true);
+        const std::string folderKey = pathKey(node.path);
+        check.set_active(uncheckedFolders.count(folderKey) == 0U);
         check.set_tooltip_text("Include this folder in de-duplication");
         addCssClass(check, "result-folder-check");
-        const std::string folderKey = pathKey(node.path);
+        folderChecks[folderKey] = &check;
         check.signal_toggled().connect([this, folderKey, &check] {
-            if (check.get_active()) {
+            const bool active = check.get_active();
+            if (active) {
                 uncheckedFolders.erase(folderKey);
             } else {
                 uncheckedFolders.insert(folderKey);
             }
+            // Keep every subfolder checkbox in this hierarchy in the same
+            // state. Unchecking a folder unchecks all subfolders below it.
+            const std::filesystem::path parentPath(folderKey);
+            for (auto& entry : folderChecks) {
+                if (entry.first == folderKey || entry.second == nullptr) {
+                    continue;
+                }
+                if (!isUnder(std::filesystem::path(entry.first), parentPath)) {
+                    continue;
+                }
+                if (entry.second->get_active() != active) {
+                    entry.second->set_active(active);
+                }
+            }
             recomputeExclusions();
         });
+        appendToBox(row, check);
+
+        // The checkbox stays at the extreme left. The folder icon moves to the
+        // right with the folder nesting depth.
+        if (depth > 0) {
+            auto& indent = makeManaged<Gtk::Box>();
+            indent.set_size_request(depth * 18, -1);
+            appendToBox(row, indent);
+        }
+
+        auto& icon = makeIcon("folder", 16);
+        {
+#if DUPLI_GTKMM_MAJOR >= 4
+            auto& iconBox = makeManaged<Gtk::Box>();
+            appendToBox(iconBox, icon);
+            iconBox.set_tooltip_text("Double-click to preview the files in " + node.path.string());
+            auto click = Gtk::GestureClick::create();
+            click->set_button(1);
+            click->signal_pressed().connect([this, &node](int pressCount, double, double) {
+                if (pressCount >= 2) {
+                    showFolderPreview(node);
+                }
+            });
+            iconBox.add_controller(click);
+            appendToBox(row, iconBox);
+#else
+            auto& eventBox = makeManaged<Gtk::EventBox>();
+            eventBox.add(icon);
+            eventBox.set_tooltip_text("Double-click to preview the files in " + node.path.string());
+            eventBox.signal_button_press_event().connect(
+                [this, &node](GdkEventButton* event) {
+                    if (event != nullptr && event->type == GDK_2BUTTON_PRESS &&
+                        event->button == 1) {
+                        showFolderPreview(node);
+                        return true;
+                    }
+                    return false;
+                });
+            appendToBox(row, eventBox);
+#endif
+        }
 
         auto& label = makeManaged<Gtk::Label>();
-        std::ostringstream text;
-        text << node.name << "  (" << node.totalDuplicateFiles << " duplicate, "
-             << node.totalUniqueFiles << " unique)";
-        label.set_text(text.str());
+        const std::string escapedName = Glib::Markup::escape_text(node.name);
+        label.set_markup(
+            escapedName + "  (<span foreground=\"#d32f2f\" weight=\"bold\">" +
+            std::to_string(node.totalDuplicateFiles) + "</span> duplicate, " +
+            std::to_string(node.totalUniqueFiles) + " unique)");
         label.set_xalign(0.0F);
         label.set_ellipsize(kEllipsizeMiddle);
-        label.set_tooltip_text(node.path.string() + "\nHere: " + std::to_string(node.ownDuplicateFiles) +
-                               " duplicate, " + std::to_string(node.ownUniqueFiles) +
-                               " unique\nSubfolders: " +
-                               std::to_string(node.subfolderDuplicateFiles) + " duplicate, " +
-                               std::to_string(node.subfolderUniqueFiles) + " unique");
+        label.set_hexpand(true);
+        label.set_tooltip_text(node.path.string());
         addCssClass(label, "result-folder-name");
-
-        appendToBox(row, check);
-        appendToBox(row, makeIcon("folder", 14));
         appendToBox(row, label, true);
-        expander.set_label_widget(row);
-
-        auto& childBox = makeManaged<Gtk::Box>();
-        childBox.set_orientation(kOrientationVertical);
-        childBox.set_spacing(1);
-        childBox.set_margin_start(12);
 
         auto& viewButton = makeManaged<Gtk::Button>();
         viewButton.set_label("View");
         addCssClass(viewButton, "thin-button");
         addCssClass(viewButton, "folder-view-button");
-        viewButton.set_tooltip_text("Show the files in " + node.path.string());
-        appendToBox(row, viewButton);
-
-        // Files are built when View is clicked the first time.
-        auto filesBuilt = std::make_shared<bool>(false);
-        viewButton.signal_clicked().connect([this, &node, &childBox, filesBuilt] {
-            if (!*filesBuilt) {
-                addFolderFiles(childBox, node);
-                *filesBuilt = true;
-            }
-            // The file grid is the last child of the folder box.
-            const std::vector<Gtk::Widget*> children = childBox.get_children();
-            if (!children.empty()) {
-                if (Gtk::Widget* last = children.back()) {
-                    last->set_visible(true);
-                    gui::showWidgetTree(*last);
-                }
-            }
+        viewButton.set_tooltip_text("Open this folder in the file manager");
+        const std::filesystem::path folderPath = node.path;
+        viewButton.signal_clicked().connect([this, folderPath] {
+            openFolderInFileManager(folderPath, logger);
         });
+        row.pack_end(viewButton, false, false, 0U);
 
 #if DUPLI_GTKMM_MAJOR >= 4
-        expander.set_child(childBox);
+        auto& clickable = makeManaged<Gtk::Box>();
+        clickable.set_orientation(kOrientationHorizontal);
+        addCssClass(clickable, "result-row-click");
+        appendToBox(clickable, row, true);
+        auto rowClick = Gtk::GestureClick::create();
+        rowClick->set_button(1);
+        rowClick->signal_pressed().connect([this, &clickable](int, double, double) {
+            highlightRow(clickable);
+        });
+        clickable.add_controller(rowClick);
+        appendToBox(parentBox, clickable);
 #else
-        expander.add(childBox);
+        auto& clickable = makeManaged<Gtk::EventBox>();
+        addCssClass(clickable, "result-row-click");
+        clickable.add(row);
+        clickable.signal_button_press_event().connect(
+            [this, &clickable](GdkEventButton* event) {
+                if (event != nullptr && event->type == GDK_BUTTON_PRESS &&
+                    event->button == 1) {
+                    highlightRow(clickable);
+                }
+                return false;
+            });
+        appendToBox(parentBox, clickable);
 #endif
-        for (std::unique_ptr<FolderNode>& child : node.children) {
-            buildFolderRows(childBox, *child, depth + 1);
-        }
-        expander.set_expanded(true);
-        appendToBox(parentBox, expander, false);
         ++folderRows;
+
+        for (std::unique_ptr<FolderNode>& child : node.children) {
+            addFolderRows(parentBox, *child, depth + 1);
+        }
+    }
+
+    void buildAtomicSection() {
+        clearBox(atomicList);
+        atomicMoves.clear();
+        atomicUnits = 0U;
+
+        const std::vector<AtomicFolderUnit> units = collectAtomicFolderUnits(records);
+        const auto strictlyUnder = [](const std::filesystem::path& item,
+                                      const std::filesystem::path& folder) {
+            return pathKey(item) != pathKey(folder) &&
+                   pathKey(item).compare(0U, pathKey(folder).size(), pathKey(folder)) == 0U &&
+                   (pathKey(folder).empty() || pathKey(folder).back() == '/' ||
+                    pathKey(item).size() == pathKey(folder).size() ||
+                    pathKey(item)[pathKey(folder).size()] == '/');
+        };
+
+        const auto duplicateFolderGroup = [&](const std::filesystem::path& folder,
+                                              const std::string& key) {
+            std::vector<std::filesystem::path> members;
+            for (const ScanRecord& record : records) {
+                if (record.isDirectory && recordKey(record) == key) {
+                    members.push_back(record.path.lexically_normal());
+                }
+            }
+            std::sort(members.begin(), members.end(),
+                      [](const std::filesystem::path& left,
+                         const std::filesystem::path& right) {
+                          if (left.string().size() != right.string().size()) {
+                              return left.string().size() < right.string().size();
+                          }
+                          return left.string() < right.string();
+                      });
+            return members;
+        };
+
+        for (const AtomicFolderUnit& unit : units) {
+            std::size_t duplicateFilesInside = 0U;
+            for (const ScanRecord& record : records) {
+                if (record.isDirectory || !strictlyUnder(record.path, unit.path)) {
+                    continue;
+                }
+                const auto count = hashCounts.find(recordKey(record));
+                if (count != hashCounts.end() && count->second > 1U) {
+                    ++duplicateFilesInside;
+                }
+            }
+            const ScanRecord* folderRecord = nullptr;
+            for (const ScanRecord& record : records) {
+                if (record.isDirectory && pathKey(record.path) == pathKey(unit.path)) {
+                    folderRecord = &record;
+                    break;
+                }
+            }
+            std::vector<std::filesystem::path> folderCopies;
+            std::filesystem::path keeper;
+            bool isDuplicateFolder = false;
+            if (folderRecord != nullptr) {
+                const std::string key = recordKey(*folderRecord);
+                const auto count = hashCounts.find(key);
+                if (count != hashCounts.end() && count->second > 1U) {
+                    folderCopies = duplicateFolderGroup(unit.path, key);
+                    if (folderCopies.size() > 1U) {
+                        keeper = folderCopies.front();
+                        isDuplicateFolder = pathKey(unit.path) != pathKey(keeper);
+                    }
+                }
+            }
+            if (duplicateFilesInside == 0U && !isDuplicateFolder) {
+                const std::string key =
+                    folderRecord != nullptr ? recordKey(*folderRecord) : std::string{};
+                if (key.empty()) {
+                    continue;
+                }
+                // The folder itself can be the keeper of an exact duplicate
+                // group. Show it only when another exact copy is present.
+                if (folderCopies.size() <= 1U) {
+                    continue;
+                }
+            }
+            ++atomicUnits;
+
+            auto& row = makeManaged<Gtk::Box>();
+            row.set_orientation(kOrientationVertical);
+            row.set_spacing(2);
+            addCssClass(row, "atomic-row");
+
+            auto& topRow = makeManaged<Gtk::Box>();
+            topRow.set_orientation(kOrientationHorizontal);
+            topRow.set_spacing(4);
+            auto& icon = makeIcon("folder", 16);
+            appendToBox(topRow, icon);
+            auto& nameLabel = makeManaged<Gtk::Label>();
+            nameLabel.set_markup("<b>" + Glib::Markup::escape_text(displayName(unit.path)) +
+                                 "</b>");
+            nameLabel.set_xalign(0.0F);
+            nameLabel.set_ellipsize(kEllipsizeMiddle);
+            nameLabel.set_hexpand(true);
+            nameLabel.set_tooltip_text(unit.path.string());
+            addCssClass(nameLabel, "atomic-folder-name");
+            appendToBox(topRow, nameLabel, true);
+            auto& viewButton = makeManaged<Gtk::Button>();
+            viewButton.set_label("View");
+            addCssClass(viewButton, "thin-button");
+            addCssClass(viewButton, "folder-view-button");
+            viewButton.set_tooltip_text("Open this folder in the file manager");
+            const std::filesystem::path folderPath = unit.path;
+            viewButton.signal_clicked().connect([this, folderPath] {
+                openFolderInFileManager(folderPath, logger);
+            });
+            topRow.pack_end(viewButton, false, false, 0U);
+            appendToBox(row, topRow);
+
+            auto& tagLabel = makeManaged<Gtk::Label>();
+            tagLabel.set_text(atomicTagText(unit.properties.tags) + "  |  " +
+                              unit.path.string());
+            tagLabel.set_xalign(0.0F);
+            tagLabel.set_line_wrap(true);
+            tagLabel.set_max_width_chars(110);
+            tagLabel.set_tooltip_text(unit.path.string());
+            addCssClass(tagLabel, "atomic-tag");
+            appendToBox(row, tagLabel);
+
+            std::string status;
+            if (duplicateFilesInside > 0U) {
+                status = std::to_string(duplicateFilesInside) +
+                         " duplicate file(s) are inside this folder. Files in this folder are "
+                         "kept in place by default.";
+            }
+            if (isDuplicateFolder) {
+                if (!status.empty()) {
+                    status += " ";
+                }
+                status += "This whole folder is an exact duplicate of " +
+                          displayName(keeper) + " (" + keeper.string() + ").";
+            } else if (!folderCopies.empty()) {
+                if (!status.empty()) {
+                    status += " ";
+                }
+                status += "An exact duplicate copy of this folder is " +
+                          displayName(keeper) + ".";
+            }
+            if (status.empty()) {
+                status = "This protected folder is kept whole.";
+            }
+            auto& statusLabel = makeManaged<Gtk::Label>();
+            statusLabel.set_text(status);
+            statusLabel.set_xalign(0.0F);
+            statusLabel.set_line_wrap(true);
+            statusLabel.set_max_width_chars(110);
+            addCssClass(statusLabel, "atomic-status");
+            appendToBox(row, statusLabel);
+
+            if (isDuplicateFolder) {
+                auto& moveCheck = makeManaged<Gtk::CheckButton>();
+                moveCheck.set_label(
+                    "Move this complete duplicate folder to the segregation folder (as one "
+                    "unit)");
+                moveCheck.set_active(false);
+                moveCheck.set_tooltip_text(
+                    "Move the complete folder with all its files, not single files");
+                addCssClass(moveCheck, "atomic-move-check");
+                const std::filesystem::path movePath = unit.path;
+                moveCheck.signal_toggled().connect([this, movePath, &moveCheck] {
+                    if (moveCheck.get_active()) {
+                        if (std::find(atomicMoves.begin(), atomicMoves.end(), movePath) ==
+                            atomicMoves.end()) {
+                            atomicMoves.push_back(movePath);
+                        }
+                    } else {
+                        atomicMoves.erase(
+                            std::remove(atomicMoves.begin(), atomicMoves.end(), movePath),
+                            atomicMoves.end());
+                    }
+                });
+                appendToBox(row, moveCheck);
+            }
+
+            appendToBox(atomicList, row);
+        }
+        atomicSection.set_visible(atomicUnits > 0U);
+        if (atomicUnits > 0U) {
+            gui::showWidgetTree(atomicList);
+        }
     }
 
     void setResults(const std::vector<std::filesystem::path>& newRoots,
@@ -754,10 +969,10 @@ struct ResultsView::Impl final {
         for (const ScanRecord& record : records) {
             ++hashCounts[recordKey(record)];
         }
-        for (std::size_t index = 0U; index < newRoots.size(); ++index) {
+        for (const std::filesystem::path& root : newRoots) {
             auto data = std::make_unique<RootData>();
-            data->root = newRoots[index];
-            data->tree = buildTree(newRoots[index]);
+            data->root = root;
+            data->tree = buildTree(root);
             data->content = std::make_unique<Gtk::Box>();
             data->content->set_orientation(kOrientationVertical);
             data->content->set_spacing(2);
@@ -765,89 +980,20 @@ struct ResultsView::Impl final {
             data->content->set_margin_end(4);
             data->content->set_margin_top(4);
             data->content->set_margin_bottom(4);
-            // Add the folder rows into the root box and then put the box in
-            // the file hierarchy of the root folder.
-            buildFolderRowsInTab(*data->content, *data->tree, 0);
-            const std::string name = newRoots[index].filename().string().empty()
-                                         ? newRoots[index].string()
-                                         : displayName(newRoots[index]);
-            notebook.append_page(*data->content, name);
-            if (Gtk::Widget* tabWidget = notebook.get_tab_label(*data->content)) {
-                tabWidget->set_tooltip_text(newRoots[index].string());
-                addCssClass(*tabWidget, "result-tab-label");
-            }
+            addFolderRows(*data->content, *data->tree, 0);
+            const std::string name = root.filename().string().empty()
+                                         ? root.string()
+                                         : displayName(root);
+            auto& tabLabel = makeManaged<Gtk::Label>();
+            tabLabel.set_markup("<b>" + Glib::Markup::escape_text(name) + "</b>");
+            tabLabel.set_tooltip_text(root.string());
+            addCssClass(tabLabel, "result-tab-label");
+            notebook.append_page(*data->content, tabLabel);
             roots.push_back(std::move(data));
         }
+        buildAtomicSection();
         recomputeExclusions();
         gui::showWidgetTree(notebook);
-    }
-
-    // Adds the root folder row itself and its children to a tab.
-    void buildFolderRowsInTab(Gtk::Box& tabBox, FolderNode& rootNode, int depth) {
-        auto& expander = makeManaged<Gtk::Expander>();
-        addCssClass(expander, "result-folder-expander");
-        auto& row = makeManaged<Gtk::Box>();
-        row.set_orientation(kOrientationHorizontal);
-        row.set_spacing(3);
-        auto& check = makeManaged<Gtk::CheckButton>();
-        check.set_active(true);
-        addCssClass(check, "result-folder-check");
-        const std::string folderKey = pathKey(rootNode.path);
-        check.signal_toggled().connect([this, folderKey, &check] {
-            if (check.get_active()) {
-                uncheckedFolders.erase(folderKey);
-            } else {
-                uncheckedFolders.insert(folderKey);
-            }
-            recomputeExclusions();
-        });
-        auto& label = makeManaged<Gtk::Label>();
-        label.set_text(rootNode.name + "  (" + std::to_string(rootNode.totalDuplicateFiles) +
-                       " duplicate, " + std::to_string(rootNode.totalUniqueFiles) + " unique)");
-        label.set_xalign(0.0F);
-        label.set_ellipsize(kEllipsizeMiddle);
-        label.set_tooltip_text(rootNode.path.string());
-        addCssClass(label, "result-folder-name");
-        appendToBox(row, check);
-        appendToBox(row, makeIcon("folder", 14));
-        appendToBox(row, label, true);
-
-        auto& viewButton = makeManaged<Gtk::Button>();
-        viewButton.set_label("View");
-        addCssClass(viewButton, "thin-button");
-        addCssClass(viewButton, "folder-view-button");
-        viewButton.set_tooltip_text("Show the files in " + rootNode.path.string());
-        auto& childBox = makeManaged<Gtk::Box>();
-        childBox.set_orientation(kOrientationVertical);
-        childBox.set_spacing(1);
-        childBox.set_margin_start(12);
-        auto filesBuilt = std::make_shared<bool>(false);
-        viewButton.signal_clicked().connect([this, &rootNode, &childBox, filesBuilt] {
-            if (!*filesBuilt) {
-                addFolderFiles(childBox, rootNode);
-                *filesBuilt = true;
-            }
-            const std::vector<Gtk::Widget*> children = childBox.get_children();
-            if (!children.empty()) {
-                if (Gtk::Widget* last = children.back()) {
-                    last->set_visible(true);
-                    gui::showWidgetTree(*last);
-                }
-            }
-        });
-        appendToBox(row, viewButton);
-        expander.set_label_widget(row);
-        for (std::unique_ptr<FolderNode>& child : rootNode.children) {
-            buildFolderRows(childBox, *child, depth + 1);
-        }
-#if DUPLI_GTKMM_MAJOR >= 4
-        expander.set_child(childBox);
-#else
-        expander.add(childBox);
-#endif
-        expander.set_expanded(true);
-        appendToBox(tabBox, expander, false);
-        ++folderRows;
     }
 
     void clear() {
@@ -861,9 +1007,15 @@ struct ResultsView::Impl final {
         uncheckedFolders.clear();
         uncheckedFiles.clear();
         excludedHex.clear();
+        folderChecks.clear();
+        highlightedRow = nullptr;
         shownFiles.clear();
         folderRows = 0U;
         fileItems = 0U;
+        atomicMoves.clear();
+        atomicUnits = 0U;
+        atomicSection.set_visible(false);
+        clearBox(atomicList);
     }
 };
 
@@ -906,10 +1058,21 @@ Gtk::Dialog* ResultsView::previewDialog() const {
 }
 
 void ResultsView::openPreviewFor(const std::filesystem::path& file) {
-    const std::string key = pathKey(file);
-    for (const ScanRecord& record : m_impl->records) {
-        if (!record.isDirectory && pathKey(record.path) == key) {
-            m_impl->showFilePreview(record);
+    const std::filesystem::path folder = file.lexically_normal().parent_path();
+    for (std::unique_ptr<Impl::RootData>& root : m_impl->roots) {
+        std::function<void(Impl::FolderNode&)> visit = [&](Impl::FolderNode& node) {
+            if (pathKey(node.path) == pathKey(folder)) {
+                m_impl->showFolderPreview(node);
+                return;
+            }
+            for (std::unique_ptr<Impl::FolderNode>& child : node.children) {
+                visit(*child);
+            }
+        };
+        if (root->tree) {
+            visit(*root->tree);
+        }
+        if (m_impl->previewModal) {
             return;
         }
     }
@@ -937,6 +1100,18 @@ std::size_t ResultsView::uncheckedFolderCount() const {
 
 std::size_t ResultsView::uncheckedFileCount() const {
     return m_impl->uncheckedFiles.size();
+}
+
+std::size_t ResultsView::atomicUnitCount() const {
+    return m_impl->atomicUnits;
+}
+
+bool ResultsView::isAtomicSectionVisible() const {
+    return m_impl->atomicSection.get_visible();
+}
+
+std::vector<std::filesystem::path> ResultsView::selectedAtomicFolderMoves() const {
+    return m_impl->atomicMoves;
 }
 
 } // namespace dupli::gui

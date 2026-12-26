@@ -61,6 +61,13 @@ public:
     [[nodiscard]] std::size_t uncheckedFolderCount() const;
     [[nodiscard]] std::size_t uncheckedFileCount() const;
 
+    // Protected (atomic) folders shown in the section below the duplicate
+    // results, and the complete duplicate folders that the user chose to move
+    // as one unit. The list is empty until the user ticks such a folder.
+    [[nodiscard]] std::size_t atomicUnitCount() const;
+    [[nodiscard]] bool isAtomicSectionVisible() const;
+    [[nodiscard]] std::vector<std::filesystem::path> selectedAtomicFolderMoves() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -185,7 +185,7 @@ void SentenceInputPanel::buildLayout() {
 
     m_addTextFieldButton.set_label("Add text field");
     m_addTextFieldButton.set_halign(kAlignEnd);
-    addCssClass(m_addTextFieldButton, "small-button");
+    addCssClass(m_addTextFieldButton, "browse-button");
     m_addTextFieldButton.set_tooltip_text("Add another multiline text field to paste text");
     m_addTextFieldButton.signal_clicked().connect([this] {
         runSafely("add paste text field", m_logger, [this] { addPasteField(); });

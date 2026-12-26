@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/crypto/blake3_hash.hpp"
+#include "core/scan/duplicate_scanner.hpp"
 
 namespace dupli {
 
@@ -27,11 +28,14 @@ enum class ImageHashAlgorithm {
 [[nodiscard]] std::optional<ImageHashAlgorithm> parseImageHashAlgorithm(std::string_view id);
 [[nodiscard]] const std::vector<ImageHashAlgorithm>& allImageHashAlgorithms();
 
-// Result of hashing one image with one algorithm and resize ratio.
+// Default square size in pixels that images are resized to before hashing.
+inline constexpr int kDefaultImageHashSize = 24;
+
+// Result of hashing one image with one algorithm and one square size.
 struct ImageHashResult final {
     bool ok{false};
     ImageHashAlgorithm algorithm{ImageHashAlgorithm::PHash};
-    double resizeRatio{1.0};
+    int hashSize{kDefaultImageHashSize};
     int imageWidth{0};
     int imageHeight{0};
     int hashRows{0};
@@ -41,11 +45,11 @@ struct ImageHashResult final {
     std::string error;
 };
 
-// Loads an image, resizes it to resizeRatio (0.01 to 1.0) and computes its
-// perceptual hash. Images are loaded in colour.
+// Loads an image, resizes it in memory to hashSize x hashSize pixels and
+// computes its perceptual hash. Images are loaded in colour.
 [[nodiscard]] ImageHashResult computeImageHash(const std::filesystem::path& file,
                                                ImageHashAlgorithm algorithm,
-                                               double resizeRatio = 1.0);
+                                               int hashSize = kDefaultImageHashSize);
 
 // Comparison of two hashes made with the same algorithm.
 struct ImageHashScore final {
@@ -59,12 +63,12 @@ struct ImageHashScore final {
 [[nodiscard]] ImageHashScore compareImageHashes(const ImageHashResult& first,
                                                 const ImageHashResult& second);
 
-// One pair of images tested with one algorithm and one resize ratio.
+// One pair of images tested with one algorithm and one square size.
 struct ImagePairComparison final {
     std::size_t first{0U};
     std::size_t second{0U};
     ImageHashAlgorithm algorithm{ImageHashAlgorithm::PHash};
-    double resizeRatio{1.0};
+    int hashSize{kDefaultImageHashSize};
     double similarity{0.0};
     bool match{false};
 };
@@ -75,14 +79,30 @@ struct ImageComparisonReport final {
     std::size_t imageCount{0U};
 };
 
-// Hashes every image with every algorithm and ratio, and compares every pair.
+// Hashes every image with every algorithm and size, and compares every pair.
 // Indices in pairs refer to the files vector.
 [[nodiscard]] ImageComparisonReport compareImageFiles(
     const std::vector<std::filesystem::path>& files,
-    const std::vector<ImageHashAlgorithm>& algorithms, const std::vector<double>& ratios);
+    const std::vector<ImageHashAlgorithm>& algorithms, const std::vector<int>& sizes);
 
 // Returns true when the file name has an image extension, including .webp.
 [[nodiscard]] bool isImageFile(const std::filesystem::path& file);
+
+// Result of the OpenCV EAST/DB text detector and text extraction.
+struct ImageTextResult final {
+    bool ok{false};
+    bool hasText{false};
+    std::string text;
+    std::vector<std::string> regions;
+    std::string error;
+};
+
+// Finds the EAST/DB text detector model. The path can be set with the
+// DUPLI_TEXT_MODEL environment variable, otherwise the app data folder is used.
+[[nodiscard]] std::filesystem::path textDetectorModelPath();
+
+// Detects text in an image with OpenCV EAST or DB (cv::dnn) and reads the text.
+[[nodiscard]] ImageTextResult detectImageText(const std::filesystem::path& file);
 
 // One image file found during an image folder scan.
 struct ImageRecord final {
@@ -93,6 +113,9 @@ struct ImageRecord final {
     // True when the image has a perceptual match with another image that has a
     // different BLAKE3 hash (so the files are not byte-identical).
     bool perceptualMatchOnly{false};
+    // Text found in the image by the text detector (empty when not checked).
+    bool hasText{false};
+    std::string extractedText;
 };
 
 // One pair of images whose perceptual hashes match.
@@ -109,13 +132,18 @@ struct ImageScanResult final {
     std::size_t imageCount{0U};
     std::size_t perceptualOnlyImages{0U};
     std::vector<std::string> errors;
+    bool textChecked{false};
+    // Atomic folders found in the searched folders (Git, HTML with assets,
+    // projects, bundles, build and package trees).
+    std::vector<AtomicFolderUnit> atomicFolders;
 };
 
 // Searches the folders recursively for image files only, hashes each image
 // with BLAKE3 and with the chosen perceptual hash, and records every pair of
-// images whose perceptual hashes match. Non-image files are ignored.
+// images whose perceptual hashes match. Non-image files are ignored. When
+// checkText is true, the text detector also looks for text in each image.
 [[nodiscard]] ImageScanResult scanImageFolders(
     const std::vector<std::filesystem::path>& folders, ImageHashAlgorithm algorithm,
-    double resizeRatio = 1.0);
+    int hashSize = kDefaultImageHashSize, bool checkText = false);
 
 } // namespace dupli

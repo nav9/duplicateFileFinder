@@ -135,10 +135,10 @@ void FolderPicker::buildLayout() {
 #endif
     m_folderScroll.set_policy(kPolicyAutomatic, kPolicyAutomatic);
     m_folderScroll.set_hexpand(true);
-    // The selected folders area is only as tall as the folder rows need.
+    // The selected folders area is 400 px tall.
     m_folderScroll.set_vexpand(false);
-    m_folderScroll.set_min_content_height(0);
-    m_folderScroll.set_max_content_height(180);
+    m_folderScroll.set_min_content_height(400);
+    m_folderScroll.set_max_content_height(400);
     setInitiallyHidden(m_folderScroll);
     appendToBox(*this, m_folderScroll, false);
 
